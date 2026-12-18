@@ -1,0 +1,7 @@
+.DS_Store
+build/
+jump-hour.xcodeproj/
+*.xcarchive
+*.dmg
+*.zip
+*.log

@@ -1,0 +1,62 @@
+name: jump-hour
+options:
+  bundleIdPrefix: com.theralls
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+targets:
+  jump-hour:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Sources
+      - path: Sources/AppIcon.icns
+        buildPhase: resources
+      - path: Sources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        INFOPLIST_FILE: Info.plist
+        PRODUCT_NAME: jump hour
+        PRODUCT_BUNDLE_IDENTIFIER: com.theralls.hourring
+        MARKETING_VERSION: "1.2"
+        CURRENT_PROJECT_VERSION: "20"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: YES
+    dependencies:
+      - target: jump-hour-widget
+        embed: true
+        codeSign: true
+
+  jump-hour-widget:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Widget
+      - path: Sources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Sources/DialMath.swift
+      - path: Sources/DialGeometry.swift
+      - path: Sources/DialComposition.swift
+      - path: Sources/TimeWords.swift
+      - path: Sources/ArcTextLayout.swift
+      - path: Sources/HeroFont.swift
+      - path: Sources/HeroMetrics.swift
+      - path: Sources/HeroLayout.swift
+    settings:
+      base:
+        INFOPLIST_FILE: Widget/Info.plist
+        PRODUCT_NAME: jumpHourWidget
+        PRODUCT_BUNDLE_IDENTIFIER: com.theralls.hourring.widget
+        MARKETING_VERSION: "1.2"
+        CURRENT_PROJECT_VERSION: "20"
+        CODE_SIGN_ENTITLEMENTS: Widget/HourRingWidget.entitlements
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: YES
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
