@@ -220,6 +220,14 @@ do {
     check(approx(blMask.minX, 0) && approx(blMask.minY, 0), "bottom-left mask anchors at (0,0)")
     check(approx(brMask.maxX, gOverride.cornerExtent) && approx(brMask.minY, 0),
           "bottom-right mask anchors at (cornerExtent, 0)")
+
+    // ScreenCornerWindow must explicitly disallow Split View tiling and never become key/main.
+    _ = NSApplication.shared
+    let cornerWin = ScreenCornerWindow(side: .bottomLeft)
+    check(cornerWin.collectionBehavior.contains(.fullScreenDisallowsTiling),
+          "ScreenCornerWindow disallows Split View tiling")
+    check(!cornerWin.canBecomeKey && !cornerWin.canBecomeMain,
+          "ScreenCornerWindow cannot become key or main")
 }
 
 if failures == 0 {

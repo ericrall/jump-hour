@@ -23,7 +23,7 @@ final class MenuPanel: NSPanel {
         isMovableByWindowBackground = false
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = false
-        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .fullScreenDisallowsTiling]
         appearance = NSAppearance(named: .darkAqua)
     }
 

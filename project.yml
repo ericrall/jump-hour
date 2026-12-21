@@ -22,7 +22,7 @@ targets:
         PRODUCT_NAME: jump hour
         PRODUCT_BUNDLE_IDENTIFIER: com.theralls.hourring
         MARKETING_VERSION: "1.2"
-        CURRENT_PROJECT_VERSION: "20"
+        CURRENT_PROJECT_VERSION: "21"
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "-"
         ENABLE_HARDENED_RUNTIME: YES
@@ -53,7 +53,7 @@ targets:
         PRODUCT_NAME: jumpHourWidget
         PRODUCT_BUNDLE_IDENTIFIER: com.theralls.hourring.widget
         MARKETING_VERSION: "1.2"
-        CURRENT_PROJECT_VERSION: "20"
+        CURRENT_PROJECT_VERSION: "21"
         CODE_SIGN_ENTITLEMENTS: Widget/HourRingWidget.entitlements
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "-"

@@ -110,13 +110,73 @@ enum FullscreenDisplayDetector {
         return nearTopBand && touchesBottom && spansHeight && substantialWidth && mostlyOnDisplay
     }
 
+    /// Whether a low-layer CoreGraphics window is macOS's per-display Desktop Wallpaper surface.
+    /// Desktop Spaces always keep this window on-screen covering the display; Native Full-Screen
+    /// Spaces and Split View hide it off-screen while keeping only `Display N Backstop`.
+    static func isDesktopWallpaperWindow(ownerName: String, windowName: String, layer: Int) -> Bool {
+        guard layer < 0 else { return false }
+        let lowerName = windowName.lowercased()
+        if lowerName.contains("backstop") || lowerName.contains("offscreen") {
+            return false
+        }
+        if ownerName == "WindowManager" && windowName == "Wallpaper" {
+            return true
+        }
+        if ownerName == "Dock" && (windowName.hasPrefix("Desktop Picture") || windowName.hasPrefix("Wallpaper")) {
+            return true
+        }
+        if ownerName == "Wallpaper" {
+            return true
+        }
+        return false
+    }
+
+    /// Whether a `layer == 0` opaque window is macOS's narrow full-height Split View resize divider
+    /// (typically 12–16 pt wide, spanning `screenRect.minY ... screenRect.maxY` inside the display).
+    static func isSplitViewDivider(_ window: WindowSnapshot, on display: DisplaySnapshot) -> Bool {
+        guard window.layer == 0, window.alpha >= minimumOpaqueAlpha else { return false }
+        let screenRect = display.screenFrameAX
+        guard screenRect.width >= 300, screenRect.height >= 200 else { return false }
+        let b = window.boundsAX
+        let isNarrow = b.width >= 4 && b.width <= 24
+        let fullHeight = b.minY <= screenRect.minY + boundsTolerance
+            && b.maxY >= screenRect.maxY - boundsTolerance
+        let interiorX = b.midX >= screenRect.minX + 60 && b.midX <= screenRect.maxX - 60
+        return isNarrow && fullHeight && interiorX
+    }
+
+    /// Computes displays currently on a non-Desktop Space (Native Full-Screen / Split View) by
+    /// checking which displays have a known macOS Desktop Wallpaper window yet lack an on-screen
+    /// wallpaper window covering them. Zero extra `NSWindow`s and zero false positives on OSes
+    /// that do not expose wallpaper windows.
+    static func nonDesktopDisplayKeys(
+        displays: [DisplaySnapshot],
+        onScreenWallpaperRects: [CGRect],
+        knownWallpaperDisplayRects: [CGRect]
+    ) -> Set<String> {
+        guard !knownWallpaperDisplayRects.isEmpty else { return [] }
+        var result = Set<String>()
+        for display in displays {
+            let screenRect = display.screenFrameAX
+            let isKnown = knownWallpaperDisplayRects.contains { covers($0, rect: screenRect) }
+            guard isKnown else { continue }
+            let isOnDesktop = onScreenWallpaperRects.contains { covers($0, rect: screenRect) }
+            if !isOnDesktop {
+                result.insert(display.key)
+            }
+        }
+        return result
+    }
+
     /// Pure per-display fullscreen detection over window, Space, and menu-bar snapshots.
     ///
-    /// A display is considered fullscreen if **any** of these six signals fires:
-    /// 0. `nonDesktopDisplayKeys` contains the display (an AppKit Desktop-Space anchor without
-    ///    `.fullScreenAuxiliary` reports `isOnActiveSpace == false` — catches every native
-    ///    Full-Screen Space, Split View, and Safari/WebKit video Space even when macOS's
-    ///    "Automatically hide and show the menu bar" is set to **Never**).
+    /// A display is considered fullscreen (or suppressed for Mission Control) if **any** signal fires:
+    /// 0a. `nonDesktopDisplayKeys` contains the display (its known macOS Desktop Wallpaper window
+    ///     is off-screen — catches every Native Full-Screen Space, Split View, and Safari/WebKit
+    ///     video Space with zero extra `NSWindow`s and zero AX IPC, even when the menu bar is set
+    ///     to Never auto-hide).
+    /// 0b. An opaque `layer == 0` Split View divider bar spans the full display height.
+    /// 0c. `exposeRects` intersects the display (Mission Control / App Exposé `ExposeShieldWindow`).
     /// 1. `barHeight >= 4` and an opaque non-system window (`layer >= 0`) covers `screenFrameAX`
     ///    (borderless HTML5 videos, legacy player fullscreen, games, presentations).
     /// 2. An opaque non-system elevated window (`layer > 0`) covers `screenFrameAX` or
@@ -125,14 +185,14 @@ enum FullscreenDisplayDetector {
     ///    (native Full-Screen Spaces, Split View, and `.hideMenuBar` video players — including
     ///    below-notch windows on MacBooks).
     /// 4. Any candidate `layer == 0` window's app reports `AXFullScreen == true` on this display
-    ///    (protects native Full-Screen Spaces & Split View even while hovering the menu bar or
-    ///    when the menu bar is globally auto-hidden or never hidden).
+    ///    (fallback for edge cases where signals 0–3 do not fire).
     /// 5. `barHeight < 4` (auto-hidden menu bar) and an opaque `layer == 0` window covering
     ///    `screenFrameAX` lacks standard window chrome (`!hasStandardChrome`).
     static func detect(
         displays: [DisplaySnapshot],
         windows: [WindowSnapshot],
         menubarRects: [CGRect],
+        exposeRects: [CGRect] = [],
         autoHidesMenuBar: Bool,
         nonDesktopDisplayKeys: Set<String> = [],
         ownPID: pid_t = 0,
@@ -150,14 +210,26 @@ enum FullscreenDisplayDetector {
         var fullscreen = Set<String>()
 
         for display in displays {
-            // Signal 0: Native Full-Screen Space detected directly via Desktop-Space anchor.
+            let screenRect = display.screenFrameAX
+            let visibleRect = display.visibleFrameAX
+
+            // Signal 0a: Native Full-Screen / Split View Space detected via off-screen Desktop Wallpaper.
             if nonDesktopDisplayKeys.contains(display.key) {
                 fullscreen.insert(display.key)
                 continue
             }
 
-            let screenRect = display.screenFrameAX
-            let visibleRect = display.visibleFrameAX
+            // Signal 0b: Native Split View divider bar (12–16 pt wide, full display height).
+            if relevantWindows.contains(where: { isSplitViewDivider($0, on: display) }) {
+                fullscreen.insert(display.key)
+                continue
+            }
+
+            // Signal 0c: Mission Control / App Exposé active on this display.
+            if exposeRects.contains(where: { $0.intersects(screenRect) }) {
+                fullscreen.insert(display.key)
+                continue
+            }
 
             // Signal 1 & 2: Full-display or elevated-layer full-frame window.
             let hasFullOrElevatedCover = relevantWindows.contains { w in
@@ -245,10 +317,21 @@ enum FullscreenDisplayDetector {
         }
     }
 
-    /// Parses raw `CGWindowListCopyWindowInfo` dictionaries into window and menu-bar snapshots.
-    static func parseWindowList(_ entries: [[String: Any]]) -> (windows: [WindowSnapshot], menubarRects: [CGRect]) {
+    /// Parsed CoreGraphics window snapshot lists for one fullscreen-detection pass.
+    struct ParsedWindowList {
+        let windows: [WindowSnapshot]
+        let menubarRects: [CGRect]
+        let wallpaperRects: [CGRect]
+        let exposeRects: [CGRect]
+    }
+
+    /// Parses raw `CGWindowListCopyWindowInfo` dictionaries into window, menu-bar, wallpaper,
+    /// and Mission Control snapshots.
+    static func parseWindowList(_ entries: [[String: Any]]) -> ParsedWindowList {
         var windows: [WindowSnapshot] = []
         var menubarRects: [CGRect] = []
+        var wallpaperRects: [CGRect] = []
+        var exposeRects: [CGRect] = []
         windows.reserveCapacity(entries.count)
 
         for entry in entries {
@@ -258,12 +341,21 @@ enum FullscreenDisplayDetector {
 
             let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
             let windowName = (entry[kCGWindowName as String] as? String) ?? ""
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+
             if ownerName == "Window Server" && windowName == "Menubar" {
                 menubarRects.append(bounds)
                 continue
             }
+            if ownerName == "WindowManager" && windowName == "ExposeShieldWindow" {
+                exposeRects.append(bounds)
+                continue
+            }
+            if isDesktopWallpaperWindow(ownerName: ownerName, windowName: windowName, layer: layer) {
+                wallpaperRects.append(bounds)
+                continue
+            }
 
-            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
             let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
             let ownerPID = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
             let number = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
@@ -278,22 +370,32 @@ enum FullscreenDisplayDetector {
                 boundsAX: bounds
             ))
         }
-        return (windows, menubarRects)
+        return ParsedWindowList(
+            windows: windows,
+            menubarRects: menubarRects,
+            wallpaperRects: wallpaperRects,
+            exposeRects: exposeRects
+        )
     }
 
     /// Live fullscreen display check over pre-captured `DisplaySnapshot`s and raw CG window entries.
-    /// Safe to call from any queue (never touches `NSScreen.screens`).
+    /// Safe to call from any queue (never touches `NSScreen.screens` or creates any AppKit windows).
     static func detectLive(
         displays: [DisplaySnapshot],
         rawEntries: [[String: Any]],
-        nonDesktopDisplayKeys: Set<String> = [],
-        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
+        nonDesktopDisplayKeys explicitNonDesktop: Set<String>? = nil,
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        allowAXProbe: Bool = true
     ) -> Set<String> {
         guard !displays.isEmpty else { return [] }
         let parsed = parseWindowList(rawEntries)
+        let nonDesktop = explicitNonDesktop ?? DesktopWallpaperRegistry.shared.nonDesktopDisplayKeys(
+            for: displays,
+            onScreenWallpaperRects: parsed.wallpaperRects
+        )
         #if !MAS_HELPER
         let axCache = LiveAXProbeCache()
-        let probe: ((WindowSnapshot, DisplaySnapshot) -> WindowAXTraits?)? = AXIsProcessTrusted()
+        let probe: ((WindowSnapshot, DisplaySnapshot) -> WindowAXTraits?)? = (allowAXProbe && AXIsProcessTrusted())
             ? { axCache.probe($0, on: $1) }
             : nil
         #else
@@ -303,18 +405,21 @@ enum FullscreenDisplayDetector {
             displays: displays,
             windows: parsed.windows,
             menubarRects: parsed.menubarRects,
+            exposeRects: parsed.exposeRects,
             autoHidesMenuBar: autoHidesMenuBar,
-            nonDesktopDisplayKeys: nonDesktopDisplayKeys,
+            nonDesktopDisplayKeys: nonDesktop,
             ownPID: ownPID,
             axProbe: probe
         )
     }
 
     /// Convenience main-thread helper for AppKit overlay controllers.
+    /// Defaults `allowAXProbe` to `false` so main-thread overlay updates never block on
+    /// cross-process Accessibility IPC.
     @MainActor
     static func liveFullscreenDisplayKeys(
         for screens: [NSScreen],
-        nonDesktopDisplayKeys: Set<String>? = nil
+        allowAXProbe: Bool = false
     ) -> Set<String> {
         let displays = displaySnapshots(for: screens)
         guard !displays.isEmpty,
@@ -322,191 +427,80 @@ enum FullscreenDisplayDetector {
                 as? [[String: Any]] else {
             return []
         }
-        let nonDesktop = nonDesktopDisplayKeys ?? FullscreenSpaceAnchor.shared.liveNonDesktopDisplayKeys()
-        return detectLive(displays: displays, rawEntries: entries, nonDesktopDisplayKeys: nonDesktop)
+        return detectLive(displays: displays, rawEntries: entries, allowAXProbe: allowAXProbe)
     }
 }
 
-/// Maintains one tiny, invisible (`alphaValue = 0`), click-through Desktop-Space anchor window per
-/// active display without `.fullScreenAuxiliary`.
+/// Thread-safe, zero-window tracker of which displays expose a macOS Desktop Wallpaper window.
 ///
-/// Because macOS places `[.canJoinAllSpaces, .stationary]` windows (without `.fullScreenAuxiliary`)
-/// on every Desktop Space and *never* on any Native Full-Screen Space, `window.isOnActiveSpace`
-/// returns `false` the instant a display switches to a native Full-Screen Space, Split View, or
-/// Safari/WebKit full-screen video Space — even when macOS's "Automatically hide and show the menu
-/// bar" is set to **Never**.
-final class FullscreenSpaceAnchor {
-    static let shared = FullscreenSpaceAnchor()
+/// Replaces any hidden AppKit anchor window (which macOS Split View / Mission Control could
+/// mistakenly tile alongside full-screen apps). On Desktop Spaces, `onScreenWallpaperRects`
+/// populates `knownWallpaperRects` for free; if the app launches while a display is already in
+/// Full Screen, a rate-limited `.optionAll` scan discovers off-screen wallpaper windows once.
+final class DesktopWallpaperRegistry {
+    static let shared = DesktopWallpaperRegistry()
 
     private let lock = NSLock()
-    private var cachedNonDesktop: Set<String> = []
-    private var clientCount = 0
-
-    // Main-thread state
-    private var anchors: [String: NSWindow] = [:]
-    private var observers: [NSObjectProtocol] = []
-    private var refreshTimer: Timer?
+    private var knownWallpaperRects: [CGRect] = []
+    private var lastFullScanUptime: TimeInterval = 0
 
     private init() {}
 
-    /// Thread-safe read of displays currently NOT on a Desktop Space (i.e. on a native Full-Screen
-    /// Space). Safe to call from background worker queues such as `WindowMarginGuard.queue`.
-    func cachedNonDesktopDisplayKeys() -> Set<String> {
+    func reset() {
         lock.lock()
-        let copy = cachedNonDesktop
-        lock.unlock()
-        return copy
-    }
-
-    func retain() {
-        let work = { [self] in
-            clientCount += 1
-            if clientCount == 1 {
-                installObserversOnMain()
-                rebuildAnchorsOnMain()
-                startRefreshTimerOnMain()
-            } else {
-                refreshStateOnMain()
-            }
-        }
-        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
-    }
-
-    func release() {
-        let work = { [self] in
-            clientCount = max(0, clientCount - 1)
-            guard clientCount == 0 else { return }
-            stopRefreshTimerOnMain()
-            removeObserversOnMain()
-            for window in anchors.values { window.orderOut(nil) }
-            anchors.removeAll()
-            storeNonDesktop([])
-        }
-        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
-    }
-
-    @MainActor
-    func liveNonDesktopDisplayKeys() -> Set<String> {
-        guard !anchors.isEmpty else { return [] }
-        let keys = computeNonDesktopOnMain()
-        storeNonDesktop(keys)
-        return keys
-    }
-
-    private func storeNonDesktop(_ keys: Set<String>) {
-        lock.lock()
-        cachedNonDesktop = keys
+        knownWallpaperRects.removeAll()
+        lastFullScanUptime = 0
         lock.unlock()
     }
 
-    private func computeNonDesktopOnMain() -> Set<String> {
-        var result = Set<String>()
-        for (key, window) in anchors {
-            // Only flag as non-desktop when the anchor itself was ordered onto Desktop Spaces
-            // (`isVisible`) yet is absent from the display's active Space.
-            if window.isVisible && !window.isOnActiveSpace {
-                result.insert(key)
+    func nonDesktopDisplayKeys(
+        for displays: [FullscreenDisplayDetector.DisplaySnapshot],
+        onScreenWallpaperRects: [CGRect]
+    ) -> Set<String> {
+        lock.lock()
+        for rect in onScreenWallpaperRects {
+            if !knownWallpaperRects.contains(where: {
+                FullscreenDisplayDetector.covers($0, rect: rect)
+                    && FullscreenDisplayDetector.covers(rect, rect: $0)
+            }) {
+                knownWallpaperRects.append(rect)
             }
         }
-        return result
-    }
 
-    private func refreshStateOnMain() {
-        storeNonDesktop(computeNonDesktopOnMain())
-    }
+        let hasUnknownDisplay = displays.contains { d in
+            !knownWallpaperRects.contains { FullscreenDisplayDetector.covers($0, rect: d.screenFrameAX) }
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldScanAll = hasUnknownDisplay && (now - lastFullScanUptime >= 5.0 || lastFullScanUptime == 0)
+        if shouldScanAll {
+            lastFullScanUptime = now
+        }
+        var snapshot = knownWallpaperRects
+        lock.unlock()
 
-    private func rebuildAnchorsOnMain() {
-        let screens = NSScreen.screens
-        var seen = Set<String>()
-        for screen in screens {
-            let key = FullscreenDisplayDetector.displayKey(for: screen)
-            seen.insert(key)
-            let frame = NSRect(x: screen.frame.minX, y: screen.frame.minY, width: 1, height: 1)
-            let window = anchors[key] ?? {
-                let w = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
-                w.alphaValue = 0
-                w.isOpaque = false
-                w.backgroundColor = .clear
-                w.hasShadow = false
-                w.ignoresMouseEvents = true
-                w.isReleasedWhenClosed = false
-                w.isMovable = false
-                w.canHide = false
-                w.hidesOnDeactivate = false
-                w.animationBehavior = .none
-                w.sharingType = .none
-                w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
-                w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-                anchors[key] = w
-                return w
-            }()
-            if window.frame != frame {
-                window.setFrame(frame, display: false)
-            }
-            if !window.isVisible {
-                window.orderBack(nil)
+        if shouldScanAll,
+           let allEntries = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
+            let discovered = FullscreenDisplayDetector.parseWindowList(allEntries).wallpaperRects
+            if !discovered.isEmpty {
+                lock.lock()
+                for rect in discovered {
+                    if !knownWallpaperRects.contains(where: {
+                        FullscreenDisplayDetector.covers($0, rect: rect)
+                            && FullscreenDisplayDetector.covers(rect, rect: $0)
+                    }) {
+                        knownWallpaperRects.append(rect)
+                    }
+                }
+                snapshot = knownWallpaperRects
+                lock.unlock()
             }
         }
-        for (key, window) in anchors where !seen.contains(key) {
-            window.orderOut(nil)
-            anchors[key] = nil
-        }
-        refreshStateOnMain()
-    }
 
-    private func installObserversOnMain() {
-        guard observers.isEmpty else { return }
-        let center = NotificationCenter.default
-        let workspace = NSWorkspace.shared.notificationCenter
-        observers.append(center.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.rebuildAnchorsOnMain()
-        })
-        observers.append(workspace.addObserver(
-            forName: NSWorkspace.activeSpaceDidChangeNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.refreshStateOnMain()
-        })
-        observers.append(workspace.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.refreshStateOnMain()
-        })
-        observers.append(workspace.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.rebuildAnchorsOnMain()
-        })
-    }
-
-    private func removeObserversOnMain() {
-        let center = NotificationCenter.default
-        let workspace = NSWorkspace.shared.notificationCenter
-        for obs in observers {
-            center.removeObserver(obs)
-            workspace.removeObserver(obs)
-        }
-        observers.removeAll()
-    }
-
-    private func startRefreshTimerOnMain() {
-        stopRefreshTimerOnMain()
-        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
-            self?.refreshStateOnMain()
-        }
-        timer.tolerance = 0.03
-        RunLoop.main.add(timer, forMode: .common)
-        refreshTimer = timer
-    }
-
-    private func stopRefreshTimerOnMain() {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
+        return FullscreenDisplayDetector.nonDesktopDisplayKeys(
+            displays: displays,
+            onScreenWallpaperRects: onScreenWallpaperRects,
+            knownWallpaperDisplayRects: snapshot
+        )
     }
 }
 

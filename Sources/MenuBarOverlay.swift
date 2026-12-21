@@ -54,9 +54,14 @@ final class MenuBarOverlayWindow: NSWindow {
         isMovable = false
         animationBehavior = .none
         level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        collectionBehavior = [
+            .canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle, .fullScreenDisallowsTiling,
+        ]
         contentView = iconView
     }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 }
 
 /// Keeps one overlay window per display, showing that display's own icon.

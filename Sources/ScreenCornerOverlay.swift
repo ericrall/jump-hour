@@ -135,7 +135,9 @@ final class ScreenCornerWindow: NSWindow {
         // corners, which macOS does not bake into captures).
         sharingType = .none
         level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        collectionBehavior = [
+            .canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle, .fullScreenDisallowsTiling,
+        ]
         contentView = cornerView
     }
 

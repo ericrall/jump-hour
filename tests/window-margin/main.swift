@@ -315,6 +315,74 @@ let splitViewFS = FullscreenDisplayDetector.detect(
 )
 check(splitViewFS == ["builtin"], "Full-Screen Split View disables margin guard on the whole display")
 
+// 5b-2. Live Split View divider regression (Safari + Antigravity with 13x878 divider & persistent menu bar):
+// Must detect Split View purely from CGWindowList with ZERO AX IPC probes (never hammering Electron/Safari).
+axCalls = 0
+let splitViewDividerOnly = FullscreenDisplayDetector.detect(
+    displays: [builtInDisplay],
+    windows: [
+        win(40, owner: "Safari", bounds: rect(0, 29, 670, 849)),
+        win(41, owner: "Antigravity", bounds: rect(682, 29, 670, 849)),
+        win(42, owner: "Safari", bounds: rect(574, 0, 13, 878)),
+    ],
+    menubarRects: [builtInBar],
+    autoHidesMenuBar: false,
+    axProbe: { _, _ in
+        axCalls += 1
+        return .init(isAXFullScreen: false, hasStandardChrome: true)
+    }
+)
+check(splitViewDividerOnly == ["builtin"], "Split View divider window detects fullscreen without AX IPC")
+check(axCalls == 0, "Split View divider detection incurs zero AX probes (got \(axCalls))")
+
+// 5b-3. Wallpaper-based Space detection (zero hidden NSWindow anchor):
+// On Desktop Space, WindowManager/Wallpaper covers the display; on Native Full-Screen/Split View it disappears.
+let desktopWallpaper = FullscreenDisplayDetector.nonDesktopDisplayKeys(
+    displays: [builtInDisplay, externalDisplay],
+    onScreenWallpaperRects: [builtInDisplay.screenFrameAX, externalDisplay.screenFrameAX],
+    knownWallpaperDisplayRects: [builtInDisplay.screenFrameAX, externalDisplay.screenFrameAX]
+)
+check(desktopWallpaper.isEmpty, "displays with on-screen Wallpaper windows are Desktop Spaces")
+
+let fullscreenMissingWallpaper = FullscreenDisplayDetector.nonDesktopDisplayKeys(
+    displays: [builtInDisplay, externalDisplay],
+    onScreenWallpaperRects: [externalDisplay.screenFrameAX],
+    knownWallpaperDisplayRects: [builtInDisplay.screenFrameAX, externalDisplay.screenFrameAX]
+)
+check(fullscreenMissingWallpaper == ["builtin"], "display missing its known Wallpaper window is a Full-Screen Space")
+
+let unknownOSWallpaper = FullscreenDisplayDetector.nonDesktopDisplayKeys(
+    displays: [builtInDisplay],
+    onScreenWallpaperRects: [],
+    knownWallpaperDisplayRects: []
+)
+check(unknownOSWallpaper.isEmpty, "absent known wallpaper windows never causes false fullscreen")
+
+check(FullscreenDisplayDetector.isDesktopWallpaperWindow(ownerName: "WindowManager", windowName: "Wallpaper", layer: -2147483624),
+      "recognizes macOS 26/27 WindowManager Wallpaper")
+check(FullscreenDisplayDetector.isDesktopWallpaperWindow(ownerName: "Dock", windowName: "Desktop Picture - 1", layer: -2147483623),
+      "recognizes macOS 14/15 Dock Desktop Picture")
+check(!FullscreenDisplayDetector.isDesktopWallpaperWindow(ownerName: "Wallpaper", windowName: "Offscreen Wallpaper Window", layer: -2147483625),
+      "ignores Offscreen Wallpaper Window")
+check(!FullscreenDisplayDetector.isDesktopWallpaperWindow(ownerName: "Window Server", windowName: "Display 1 Backstop", layer: -2147483626),
+      "ignores Display Backstop window")
+
+// 5b-4. Mission Control (WindowManager ExposeShieldWindow) suspends clamping with zero AX IPC.
+axCalls = 0
+let missionControl = FullscreenDisplayDetector.detect(
+    displays: [builtInDisplay],
+    windows: [win(43, owner: "Safari", bounds: rect(57, 362, 193, 244))],
+    menubarRects: [builtInBar],
+    exposeRects: [builtInDisplay.screenFrameAX],
+    autoHidesMenuBar: false,
+    axProbe: { _, _ in
+        axCalls += 1
+        return .init(isAXFullScreen: false, hasStandardChrome: true)
+    }
+)
+check(missionControl == ["builtin"], "Mission Control ExposeShieldWindow suspends clamping on display")
+check(axCalls == 0, "Mission Control detection incurs zero AX probes (got \(axCalls))")
+
 // 5c. Never-hide menu bar (`AutoHideMenuBarOption = 2`): Menubar stays visible AND window sits
 // below persistent menu bar + titlebar (y = 58, height = 820) — caught by Signal 0 (Desktop-Space
 // anchor) AND by Signal 4 (relaxed below-titlebar AX candidate).

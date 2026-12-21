@@ -102,9 +102,11 @@ final class DisplayFrameWindow: NSWindow {
         hidesOnDeactivate = false
         animationBehavior = .none
         level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)
-        // Omit `.fullScreenAuxiliary` so macOS automatically keeps the frame off native
-        // Full-Screen App Spaces while keeping it anchored on every Desktop Space.
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        // Explicitly opt out of Full-Screen Spaces and Split View tiling so macOS never tiles
+        // the frame alongside full-screen apps or shows it in Mission Control.
+        collectionBehavior = [
+            .canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone, .fullScreenDisallowsTiling,
+        ]
         contentView = frameView
     }
 
@@ -141,7 +143,6 @@ final class DisplayFrameOverlayController {
 
         if enabled {
             if changed {
-                FullscreenSpaceAnchor.shared.retain()
                 installObservers()
                 startWallpaperStoreWatcher()
                 startVisibilityTimer()
@@ -173,11 +174,7 @@ final class DisplayFrameOverlayController {
 
     /// Tears down all windows, observers, timers, and file watchers.
     func tearDown() {
-        let wasEnabled = enabled
         enabled = false
-        if wasEnabled {
-            FullscreenSpaceAnchor.shared.release()
-        }
         pendingReload?.cancel()
         pendingReload = nil
         stopVisibilityTimer()
@@ -279,8 +276,9 @@ final class DisplayFrameOverlayController {
     }
 
     /// Displays currently occupied by a fullscreen Space, Split View, or fullscreen video/app.
+    /// Uses pure CGWindowList signals (no AX IPC on the main thread).
     private func fullscreenDisplayKeys(for screens: [NSScreen]) -> Set<String> {
-        FullscreenDisplayDetector.liveFullscreenDisplayKeys(for: screens)
+        FullscreenDisplayDetector.liveFullscreenDisplayKeys(for: screens, allowAXProbe: false)
     }
 
     // MARK: - Observers & wallpaper store watcher
@@ -304,7 +302,10 @@ final class DisplayFrameOverlayController {
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.rebuildAll() }
+            Task { @MainActor in
+                DesktopWallpaperRegistry.shared.reset()
+                self?.rebuildAll()
+            }
         })
 
         observers.append(workspace.addObserver(

@@ -97,7 +97,6 @@ final class WindowMarginGuard {
         queue.async { [weak self] in
             guard let self, !self.running else { return }
             self.running = true
-            FullscreenSpaceAnchor.shared.retain()
             self.motionState.removeAll()
             self.backoffs.removeAll()
             self.fullscreenGrace.reset()
@@ -117,9 +116,7 @@ final class WindowMarginGuard {
         removeObserversOnMain()
         queue.async { [weak self] in
             guard let self else { return }
-            let wasRunning = self.running
             self.running = false
-            if wasRunning { FullscreenSpaceAnchor.shared.release() }
             self.timer?.setEventHandler {}
             self.timer?.cancel()
             self.timer = nil
@@ -139,6 +136,7 @@ final class WindowMarginGuard {
 
     private func refreshScreensOnMain() {
         let capture = { [weak self] in
+            DesktopWallpaperRegistry.shared.reset()
             let snapshots = FullscreenDisplayDetector.displaySnapshots(for: NSScreen.screens)
             let entries = snapshots.map {
                 DisplayEntry(snapshot: $0, plan: WindowMarginPlan(visibleFrame: $0.visibleFrameAX))
@@ -209,11 +207,9 @@ final class WindowMarginGuard {
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let displaySnapshots = displays.map(\.snapshot)
-        let nonDesktopKeys = FullscreenSpaceAnchor.shared.cachedNonDesktopDisplayKeys()
         let liveFullscreen = FullscreenDisplayDetector.detectLive(
             displays: displaySnapshots,
             rawEntries: entries,
-            nonDesktopDisplayKeys: nonDesktopKeys,
             ownPID: ownPID
         )
         let suppressedDisplays = fullscreenGrace.update(
@@ -222,7 +218,7 @@ final class WindowMarginGuard {
         )
         if liveFullscreen != lastNotifiedFullscreen {
             lastNotifiedFullscreen = liveFullscreen
-            self.logger.info("fullscreen displays changed: \(liveFullscreen.sorted().joined(separator: ","), privacy: .public) (nonDesktop=\(nonDesktopKeys.sorted().joined(separator: ","), privacy: .public))")
+            self.logger.info("fullscreen displays changed: \(liveFullscreen.sorted().joined(separator: ","), privacy: .public)")
             if let callback = onFullscreenDisplaysChanged {
                 DispatchQueue.main.async { callback(liveFullscreen) }
             }
