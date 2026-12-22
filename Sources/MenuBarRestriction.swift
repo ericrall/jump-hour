@@ -22,7 +22,12 @@ final class MenuBarRestriction {
     private var configurationClass: NSObject.Type?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var refreshTimer: Timer?
-    private var lastRunningBundleIDs: Set<String> = []
+    private var activeAllowedBundles: Set<String> = []
+    private var installedBundleIDs: Set<String> = []
+    private var lastDiskScanTime: TimeInterval = 0
+    private var diskScanInFlight = false
+    private let scanQueue = DispatchQueue(label: "com.theralls.hourring.menubarscan", qos: .utility)
+    private static let diskScanInterval: TimeInterval = 300
 
     var isClockHidden: Bool { assertion != nil }
 
@@ -62,7 +67,8 @@ final class MenuBarRestriction {
         guard load(), assertion == nil, let configurationClass, let assertionClass else { return }
 
         let allowedItems = Self.systemItemIDs.filter { $0 != Self.clockSystemItemID }
-        let bundles = allowedBundleIdentifiers()
+        let bundleSet = currentAllowedBundleSet()
+        let bundles = bundleSet.sorted()
 
         guard let allocated = configurationClass.perform(NSSelectorFromString("alloc"))?
                 .takeUnretainedValue() as? NSObject,
@@ -84,9 +90,10 @@ final class MenuBarRestriction {
                 self.assertion = nil
             } else {
                 self.assertion = newAssertion
-                self.lastRunningBundleIDs = Self.runningBundleIDs()
+                self.activeAllowedBundles = bundleSet
                 self.observeWorkspace()
                 self.startRefreshTimer()
+                self.refreshInstalledBundleIDsInBackgroundIfNeeded()
             }
         }
         let block = unsafeBitCast(completion, to: AnyObject.self)
@@ -102,29 +109,55 @@ final class MenuBarRestriction {
             assertion.perform(NSSelectorFromString("invalidate"))
         }
         assertion = nil
+        activeAllowedBundles.removeAll()
     }
 
     // MARK: - Allow-list
 
     /// Every app whose menu-bar item should survive. System items are handled by the
-    /// integer allow-list; these ids cover third-party items. The list is a snapshot,
-    /// so it is rebuilt whenever an app launches or quits.
-    private func allowedBundleIdentifiers() -> [String] {
-        var identifiers = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+    /// integer allow-list; these ids cover third-party items. Disk scanning runs on a
+    /// background utility queue and is cached so launches never block the main thread.
+    private func currentAllowedBundleSet() -> Set<String> {
+        var identifiers = Self.runningBundleIDs()
+        identifiers.formUnion(installedBundleIDs)
         identifiers.insert(Bundle.main.bundleIdentifier ?? "com.theralls.hourring")
         identifiers.insert("com.apple.controlcenter")
         identifiers.insert("com.apple.systemuiserver")
         identifiers.insert("com.apple.notificationcenterui")
-        for base in ["/Applications", NSString(string: "~/Applications").expandingTildeInPath,
-                     "/System/Applications"] {
-            for url in appBundles(in: base, depth: 2) {
-                if let id = Bundle(url: url)?.bundleIdentifier { identifiers.insert(id) }
-            }
-        }
-        return identifiers.sorted()
+        return identifiers
     }
 
-    private func appBundles(in path: String, depth: Int) -> [URL] {
+    private func refreshInstalledBundleIDsInBackgroundIfNeeded() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !diskScanInFlight,
+              installedBundleIDs.isEmpty || (now - lastDiskScanTime) >= Self.diskScanInterval else {
+            return
+        }
+        diskScanInFlight = true
+        scanQueue.async { [weak self] in
+            var discovered = Set<String>()
+            for base in ["/Applications", NSString(string: "~/Applications").expandingTildeInPath,
+                         "/System/Applications"] {
+                for url in Self.appBundles(in: base, depth: 2) {
+                    if let id = Bundle(url: url)?.bundleIdentifier {
+                        discovered.insert(id)
+                    }
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.diskScanInFlight = false
+                self.lastDiskScanTime = ProcessInfo.processInfo.systemUptime
+                let addedNew = !discovered.isSubset(of: self.activeAllowedBundles)
+                self.installedBundleIDs = discovered
+                if self.assertion != nil && addedNew {
+                    self.reapply()
+                }
+            }
+        }
+    }
+
+    private static func appBundles(in path: String, depth: Int) -> [URL] {
         guard depth > 0 else { return [] }
         let url = URL(fileURLWithPath: path)
         guard let contents = try? FileManager.default.contentsOfDirectory(
@@ -142,13 +175,17 @@ final class MenuBarRestriction {
     private func observeWorkspace() {
         guard workspaceObservers.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didLaunchApplicationNotification,
-                     NSWorkspace.didTerminateApplicationNotification] {
-            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.reapply()
+        let token = center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification,
+                                       object: nil, queue: .main) { [weak self] note in
+            guard let self, self.assertion != nil else { return }
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               let id = app.bundleIdentifier,
+               self.activeAllowedBundles.contains(id) {
+                return
             }
-            workspaceObservers.append(token)
+            self.reapply()
         }
+        workspaceObservers.append(token)
     }
 
     private func removeWorkspaceObservers() {
@@ -158,13 +195,14 @@ final class MenuBarRestriction {
     }
 
     /// The allow-list is a snapshot, so a menu-bar app that starts later would be
-    /// hidden. React to launches and quits, and poll cheaply in case a notification is
+    /// hidden. React to untracked launches, and poll cheaply in case a notification is
     /// missed (a launch that happened while this app was asleep, for instance).
     private func startRefreshTimer() {
         refreshTimer?.invalidate()
         let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
             guard let self, self.assertion != nil else { return }
-            guard Self.runningBundleIDs() != self.lastRunningBundleIDs else { return }
+            let running = Self.runningBundleIDs()
+            guard !running.isSubset(of: self.activeAllowedBundles) else { return }
             self.reapply()
         }
         timer.tolerance = 2

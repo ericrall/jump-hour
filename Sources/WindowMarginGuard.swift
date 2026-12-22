@@ -139,10 +139,13 @@ final class WindowMarginGuard {
             DesktopWallpaperRegistry.shared.reset()
             let snapshots = FullscreenDisplayDetector.displaySnapshots(for: NSScreen.screens)
             let entries = snapshots.map {
-                DisplayEntry(snapshot: $0, plan: WindowMarginPlan(visibleFrame: $0.visibleFrameAX))
+                DisplayEntry(snapshot: $0, plan: WindowMarginPlan(visibleFrame: $0.visibleFrameAX,
+                                                                  policy: $0.marginPolicy))
             }
             self?.queue.async {
                 self?.cachedDisplays = entries
+                self?.motionState.removeAll()
+                self?.backoffs.removeAll()
             }
         }
         if Thread.isMainThread {
@@ -277,8 +280,10 @@ final class WindowMarginGuard {
             }
 
             // Suspend all margin clamping on displays currently in full-screen mode (including
-            // full-screen videos, native Full-Screen Spaces, Split View, and exit-settle grace).
-            if suppressedDisplays.contains(displayEntry.snapshot.key) {
+            // full-screen videos, native Full-Screen Spaces, Split View, and exit-settle grace)
+            // or where display policy disables margins (e.g. landscape Screen Sharing Virtual Display).
+            if !displayEntry.snapshot.marginPolicy.isEnabled
+                || suppressedDisplays.contains(displayEntry.snapshot.key) {
                 motionState[windowID] = nil
                 backoffs[windowID] = nil
                 continue

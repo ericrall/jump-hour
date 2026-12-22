@@ -230,6 +230,83 @@ do {
           "ScreenCornerWindow cannot become key or main")
 }
 
+// 9. High-Performance Screen Sharing Virtual Display portrait (bottom-only) vs landscape (off):
+do {
+    check(DisplayMarginPolicy.isScreenSharingVirtualDisplay(
+        localizedName: "Screen Sharing Virtual Display",
+        vendorNumber: 0x6161_706c,
+        modelNumber: 0x1234,
+        serialNumber: 0x6d76_7300,
+        isBuiltin: false
+    ), "detects Apple High-Performance Screen Sharing Virtual Display by MVS signature")
+
+    check(DisplayMarginPolicy.isScreenSharingVirtualDisplay(
+        localizedName: "Virtuelles Bildschirmfreigabe-Display",
+        vendorNumber: 0x6161_706c,
+        modelNumber: 0x1234,
+        serialNumber: 0x6d76_7301,
+        isBuiltin: false
+    ), "detects non-English Screen Sharing Virtual Display by vendor/model/serial")
+
+    check(DisplayMarginPolicy.isScreenSharingVirtualDisplay(
+        localizedName: "Screen Sharing Virtual Display",
+        vendorNumber: 0,
+        modelNumber: 0,
+        serialNumber: 0,
+        isBuiltin: false
+    ), "detects Screen Sharing Virtual Display by localized name fallback")
+
+    check(!DisplayMarginPolicy.isScreenSharingVirtualDisplay(
+        localizedName: "Built-in Retina Display",
+        vendorNumber: 0x0610,
+        modelNumber: 0xa051,
+        serialNumber: 0,
+        isBuiltin: true
+    ), "never misclassifies built-in display")
+
+    check(!DisplayMarginPolicy.isScreenSharingVirtualDisplay(
+        localizedName: "Studio Display",
+        vendorNumber: 0x0610,
+        modelNumber: 0xae36,
+        serialNumber: 12345,
+        isBuiltin: false
+    ), "never misclassifies physical external display")
+
+    // Portrait iOS Screen Sharing Virtual Display (540x998, 31pt menu bar): no side frame, 20pt bottom.
+    let portraitScreen = CGRect(x: 0, y: 0, width: 540, height: 998)
+    let portraitVisible = CGRect(x: 0, y: 0, width: 540, height: 967)
+    let portraitPolicy = DisplayMarginPolicy.resolve(screenSize: portraitScreen.size, isScreenSharingVirtual: true)
+    check(portraitPolicy == .bottomOnly, "portrait Screen Sharing Virtual Display uses .bottomOnly")
+    let gPortrait = DisplayFrameGeometry(screenFrame: portraitScreen, visibleFrame: portraitVisible, policy: portraitPolicy)!
+    check(rectApprox(gPortrait.windowFrame, CGRect(x: 0, y: 0, width: 540, height: 967)),
+          "portrait virtual windowFrame excludes menu bar")
+    check(rectApprox(gPortrait.cutoutRect, CGRect(x: 0, y: 20, width: 540, height: 947)),
+          "portrait virtual cutoutRect drops left/right sides (x=0, width=540) and keeps 20 pt bottom")
+
+    // Verify 1:1 match with WindowMarginPlan(.bottomOnly) in AX coords.
+    let portraitVisibleAX = WindowMarginPlan.visibleFrameAX(cocoaFrame: portraitVisible, primaryHeight: portraitScreen.maxY)
+    let portraitSafeAX = WindowMarginPlan(visibleFrame: portraitVisibleAX, policy: portraitPolicy).safeFrame!
+    let cutoutScreen = CGRect(x: gPortrait.windowFrame.minX + gPortrait.cutoutRect.minX,
+                              y: gPortrait.windowFrame.minY + gPortrait.cutoutRect.minY,
+                              width: gPortrait.cutoutRect.width,
+                              height: gPortrait.cutoutRect.height)
+    let cutoutAX = WindowMarginPlan.visibleFrameAX(cocoaFrame: cutoutScreen, primaryHeight: portraitScreen.maxY)
+    check(rectApprox(cutoutAX, portraitSafeAX), "portrait bottom-only cutout matches WindowMarginPlan.safeFrame")
+
+    // Landscape iOS Screen Sharing Virtual Display (998x540): frame completely off (.none -> nil).
+    let landscapeScreen = CGRect(x: 0, y: 0, width: 998, height: 540)
+    let landscapeVisible = CGRect(x: 0, y: 0, width: 998, height: 509)
+    let landscapePolicy = DisplayMarginPolicy.resolve(screenSize: landscapeScreen.size, isScreenSharingVirtual: true)
+    check(landscapePolicy == .none && !landscapePolicy.isEnabled,
+          "landscape Screen Sharing Virtual Display disables frame completely")
+    check(DisplayFrameGeometry(screenFrame: landscapeScreen, visibleFrame: landscapeVisible, policy: landscapePolicy) == nil,
+          "DisplayFrameGeometry returns nil for .none policy")
+
+    // Physical portrait monitor (1440x2560) keeps full margins.
+    check(DisplayMarginPolicy.resolve(screenSize: CGSize(width: 1440, height: 2560), isScreenSharingVirtual: false) == .full,
+          "physical portrait monitor keeps .full margins")
+}
+
 if failures == 0 {
     print("PASS: \(checks) display-frame checks")
     exit(0)

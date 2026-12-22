@@ -19,6 +19,7 @@ swiftc -Onone \
   "$ROOT/Sources/MinuteMark.swift" \
   "$ROOT/Sources/InkContrast.swift" \
   "$ROOT/Sources/Preferences.swift" \
+  "$ROOT/Sources/NotificationCenterControl.swift" \
   "$ROOT/Sources/DisplayStyle.swift" \
   "$ROOT/Sources/ClockIconView.swift" \
   "$ROOT/Sources/MenuBarInk.swift" \

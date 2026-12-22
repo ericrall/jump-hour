@@ -34,6 +34,7 @@ final class Preferences {
         static let menuBarIconStyle = "menuBarIconStyle"
         static let hideSystemClock = "hideSystemClock"
         static let clickOpensNotificationCenter = "clickOpensNotificationCenter"
+        static let notificationCenterAnimation = "notificationCenterAnimation"
         static let perDisplayIcons = "perDisplayIcons"
         static let displayStyles = "displayStyles"
         static let windowMarginGuard = "windowMarginGuard"
@@ -195,6 +196,16 @@ final class Preferences {
     var clickOpensNotificationCenter: Bool {
         get { defaults.bool(forKey: Key.clickOpensNotificationCenter) }
         set { defaults.set(newValue, forKey: Key.clickOpensNotificationCenter) }
+    }
+
+    /// Whether clicking the menu-bar icon slides Notification Center smoothly or snaps it open.
+    var notificationCenterAnimation: NotificationCenterAnimation {
+        get {
+            guard let raw = defaults.string(forKey: Key.notificationCenterAnimation),
+                  let style = NotificationCenterAnimation(rawValue: raw) else { return .slide }
+            return style
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.notificationCenterAnimation) }
     }
 
     /// Leaves 20 pt around filled windows so the focused menu bar keeps its light treatment

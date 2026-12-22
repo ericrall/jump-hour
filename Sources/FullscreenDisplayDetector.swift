@@ -19,6 +19,17 @@ enum FullscreenDisplayDetector {
         let key: String
         let screenFrameAX: CGRect
         let visibleFrameAX: CGRect
+        let marginPolicy: DisplayMarginPolicy
+
+        init(key: String,
+             screenFrameAX: CGRect,
+             visibleFrameAX: CGRect,
+             marginPolicy: DisplayMarginPolicy = .full) {
+            self.key = key
+            self.screenFrameAX = screenFrameAX
+            self.visibleFrameAX = visibleFrameAX
+            self.marginPolicy = marginPolicy
+        }
 
         /// Measured menu-bar height on this display (`0` when globally auto-hidden).
         var barHeight: CGFloat {
@@ -302,6 +313,22 @@ enum FullscreenDisplayDetector {
         return (value as? Bool) ?? false
     }
 
+    /// Resolves the margin & display-frame policy for a live `NSScreen` (automatically drops side
+    /// margins in portrait mode and disables the frame completely in landscape mode on macOS
+    /// High-Performance Screen Sharing virtual displays).
+    static func marginPolicy(for screen: NSScreen) -> DisplayMarginPolicy {
+        let rawID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+        let displayID = CGDirectDisplayID(rawID)
+        let isVirtual = DisplayMarginPolicy.isScreenSharingVirtualDisplay(
+            localizedName: screen.localizedName,
+            vendorNumber: CGDisplayVendorNumber(displayID),
+            modelNumber: CGDisplayModelNumber(displayID),
+            serialNumber: CGDisplaySerialNumber(displayID),
+            isBuiltin: CGDisplayIsBuiltin(displayID) != 0
+        )
+        return DisplayMarginPolicy.resolve(screenSize: screen.frame.size, isScreenSharingVirtual: isVirtual)
+    }
+
     /// Builds `DisplaySnapshot` entries for all active `NSScreen`s (must be called on main thread).
     static func displaySnapshots(for screens: [NSScreen]) -> [DisplaySnapshot] {
         guard let primary = screens.first(where: { $0.frame.origin == .zero }) ?? screens.first else {
@@ -312,7 +339,8 @@ enum FullscreenDisplayDetector {
             DisplaySnapshot(
                 key: displayKey(for: screen),
                 screenFrameAX: screenFrameAX(cocoaFrame: screen.frame, primaryHeight: primaryHeight),
-                visibleFrameAX: screenFrameAX(cocoaFrame: screen.visibleFrame, primaryHeight: primaryHeight)
+                visibleFrameAX: screenFrameAX(cocoaFrame: screen.visibleFrame, primaryHeight: primaryHeight),
+                marginPolicy: marginPolicy(for: screen)
             )
         }
     }

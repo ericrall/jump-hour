@@ -212,30 +212,54 @@ if let wrapped = NotificationCenterSwipe.appendPayload(Data([0, 0, 0, 2]), began
     check(false, "appendPayload accepts [0, 0, 0, 2] header")
 }
 
-if let open = NotificationCenterSwipe.openEvents(now: 123456) {
-    check(open.count == 3, "openEvents builds 3 phases")
-    let phases = open.map { $0.getIntegerValueField(CGEventField(rawValue: 132)!) }
-    check(phases == [1, 2, 4], "openEvents phases are Began, Changed, Ended")
-    check(open.allSatisfy { $0.getIntegerValueField(CGEventField(rawValue: 55)!) == 31 },
-          "openEvents use CGEventType 31")
-    check(open.allSatisfy { $0.getIntegerValueField(CGEventField(rawValue: 110)!) == 27 },
-          "openEvents use IOHID type 27")
-    check(open.allSatisfy { $0.getIntegerValueField(CGEventField(rawValue: 123)!) == 9 },
-          "openEvents use motion 9 (FromRightEdge)")
-    check(near(open[2].getDoubleValueField(CGEventField(rawValue: 129)!), -9999),
-          "openEvents Ended velocityX is -9999")
+if let openSlide = NotificationCenterSwipe.openEvents(style: .slide, now: 123456) {
+    check(openSlide.count == 3, "openEvents(.slide) builds 3 phases")
+    let phases = openSlide.map { $0.getIntegerValueField(CGEventField(rawValue: 132)!) }
+    check(phases == [1, 2, 4], "openEvents(.slide) phases are Began, Changed, Ended")
+    check(openSlide.allSatisfy { $0.getIntegerValueField(CGEventField(rawValue: 55)!) == 31 },
+          "openEvents(.slide) use CGEventType 31")
+    check(openSlide.allSatisfy { $0.getIntegerValueField(CGEventField(rawValue: 110)!) == 27 },
+          "openEvents(.slide) use IOHID type 27")
+    check(openSlide.allSatisfy { $0.getIntegerValueField(CGEventField(rawValue: 123)!) == 9 },
+          "openEvents(.slide) use motion 9 (FromRightEdge)")
+    check(near(openSlide[0].getDoubleValueField(CGEventField(rawValue: 124)!), 0.01, 1e-4)
+          && near(openSlide[1].getDoubleValueField(CGEventField(rawValue: 124)!), 0.05, 1e-4)
+          && near(openSlide[2].getDoubleValueField(CGEventField(rawValue: 124)!), 0.10, 1e-4),
+          "openEvents(.slide) ramps progress 0.01 -> 0.05 -> 0.10")
+    check(near(openSlide[2].getDoubleValueField(CGEventField(rawValue: 129)!), 20),
+          "openEvents(.slide) Ended velocityX is +20 for critically-damped glide")
 } else {
-    check(false, "openEvents builds valid CGEvents")
+    check(false, "openEvents(.slide) builds valid CGEvents")
 }
 
-if let close = NotificationCenterSwipe.closeEvents(now: 123456) {
-    check(close.count == 3, "closeEvents builds 3 phases")
-    check(close.allSatisfy { $0.getIntegerValueField(CGEventField(rawValue: 123)!) == 1 },
-          "closeEvents use motion 1 (HorizontalX)")
-    check(near(close[2].getDoubleValueField(CGEventField(rawValue: 129)!), 9999),
-          "closeEvents Ended velocityX is +9999")
+if let openSnap = NotificationCenterSwipe.openEvents(style: .snap, now: 123456) {
+    check(openSnap.count == 3, "openEvents(.snap) builds 3 phases")
+    check(openSnap.allSatisfy { near($0.getDoubleValueField(CGEventField(rawValue: 124)!), 1.0) },
+          "openEvents(.snap) places progress at 1.0")
+    check(near(openSnap[2].getDoubleValueField(CGEventField(rawValue: 129)!), 0),
+          "openEvents(.snap) Ended velocityX is 0 for instant rest without spring overshoot")
 } else {
-    check(false, "closeEvents builds valid CGEvents")
+    check(false, "openEvents(.snap) builds valid CGEvents")
+}
+
+if let closeSlide = NotificationCenterSwipe.closeEvents(style: .slide, now: 123456) {
+    check(closeSlide.count == 3, "closeEvents(.slide) builds 3 phases")
+    check(closeSlide.allSatisfy { $0.getIntegerValueField(CGEventField(rawValue: 123)!) == 1 },
+          "closeEvents(.slide) use motion 1 (HorizontalX)")
+    check(near(closeSlide[2].getDoubleValueField(CGEventField(rawValue: 129)!), 35),
+          "closeEvents(.slide) Ended velocityX is +35")
+} else {
+    check(false, "closeEvents(.slide) builds valid CGEvents")
+}
+
+if let closeSnap = NotificationCenterSwipe.closeEvents(style: .snap, now: 123456) {
+    check(closeSnap.count == 3, "closeEvents(.snap) builds 3 phases")
+    check(closeSnap.allSatisfy { $0.getIntegerValueField(CGEventField(rawValue: 123)!) == 1 },
+          "closeEvents(.snap) use motion 1 (HorizontalX)")
+    check(near(closeSnap[2].getDoubleValueField(CGEventField(rawValue: 129)!), 9999),
+          "closeEvents(.snap) Ended velocityX is +9999")
+} else {
+    check(false, "closeEvents(.snap) builds valid CGEvents")
 }
 
 if let comp = NotificationCenterSwipe.companion() {
@@ -286,6 +310,81 @@ check(cmdClick.mouseUp(at: CGPoint(x: 1284, y: 15)) == .none,
 cmdClick.mouseDown(at: CGPoint(x: 400, y: 400), hasCommand: true, inHitRects: [hitRect], panelOpen: false)
 check(cmdClick.mouseUp(at: CGPoint(x: 400, y: 400)) == .none,
       "⌘-click outside icon is ignored")
+
+// MARK: - StatusItemClickContext & tap deduplication
+
+let menubarWin = StatusItemClickWindow(
+    ownerPID: 627, ownerName: "Window Server", windowName: "Menubar",
+    layer: 24, bounds: CGRect(x: 0, y: 0, width: 1352, height: 29)
+)
+let statusIndicatorWin = StatusItemClickWindow(
+    ownerPID: 627, ownerName: "Window Server", windowName: "StatusIndicator",
+    layer: 2_147_483_630, bounds: CGRect(x: 1250, y: 0, width: 40, height: 29)
+)
+let ownOverlayWin = StatusItemClickWindow(
+    ownerPID: 793, ownerName: "jump hour", windowName: "",
+    layer: 26, bounds: CGRect(x: 1258, y: 0, width: 32, height: 30)
+)
+let ncDrawerWin = StatusItemClickWindow(
+    ownerPID: 1180, ownerName: "Notification Center", windowName: "Notification Center",
+    layer: 23, bounds: CGRect(x: 0, y: 0, width: 1352, height: 878)
+)
+let popupMenuWin = StatusItemClickWindow(
+    ownerPID: 555, ownerName: "Safari", windowName: "",
+    layer: 101, bounds: CGRect(x: 1200, y: 0, width: 200, height: 300)
+)
+let desktopWidgetWin = StatusItemClickWindow(
+    ownerPID: 1180, ownerName: "Notification Center", windowName: "",
+    layer: -2147483623, bounds: CGRect(x: 0, y: 0, width: 400, height: 400)
+)
+
+// Normal visible menu bar with NC closed (including bottom edge of 30pt icon over 29pt bar).
+let ctxClosed = NotificationCenterControl.evaluateClickContext(
+    at: CGPoint(x: 1274, y: 29.5),
+    windows: [statusIndicatorWin, ownOverlayWin, menubarWin, desktopWidgetWin],
+    ownPID: 793,
+    ncPIDs: [1180]
+)
+check(ctxClosed.canTriggerFromTap, "visible menu bar with own overlay & status indicator allows tap trigger")
+check(!ctxClosed.notificationCenterOpen, "negative-layer desktop widget does not count as open NC")
+
+// Visible menu bar with NC open.
+let ctxOpen = NotificationCenterControl.evaluateClickContext(
+    at: CGPoint(x: 1274, y: 15),
+    windows: [statusIndicatorWin, ownOverlayWin, menubarWin, ncDrawerWin],
+    ownPID: 793,
+    ncPIDs: [1180]
+)
+check(ctxOpen.canTriggerFromTap, "NC drawer (layer 23) below menu bar still allows tap close trigger")
+check(ctxOpen.notificationCenterOpen, "layer-23 NC drawer is detected as open")
+
+// Fullscreen / auto-hidden menu bar (no Menubar window at click point) blocks tap trigger.
+let ctxHiddenBar = NotificationCenterControl.evaluateClickContext(
+    at: CGPoint(x: 1274, y: 15),
+    windows: [ownOverlayWin],
+    ownPID: 793,
+    ncPIDs: [1180]
+)
+check(!ctxHiddenBar.canTriggerFromTap, "missing Menubar window suppresses tap trigger (fullscreen/auto-hide safety)")
+
+// Higher-layer popup/modal covering the click point blocks tap trigger.
+let ctxOccluded = NotificationCenterControl.evaluateClickContext(
+    at: CGPoint(x: 1274, y: 15),
+    windows: [popupMenuWin, ownOverlayWin, menubarWin],
+    ownPID: 793,
+    ncPIDs: [1180]
+)
+check(!ctxOccluded.canTriggerFromTap, "higher-layer non-own window covering icon suppresses tap trigger")
+
+// Tap deduplication suppresses immediate AppKit mouseDown once, then expires cleanly.
+NotificationCenterControl.resetTapDedupeForTesting()
+check(!NotificationCenterControl.consumeTapHandled(now: 100.0), "fresh state has no pending tap click")
+NotificationCenterControl.recordTapHandledForTesting(at: 100.0)
+check(NotificationCenterControl.consumeTapHandled(now: 100.015), "AppKit mouseDown 15ms later is deduplicated")
+check(!NotificationCenterControl.consumeTapHandled(now: 100.030), "second consume returns false once cleared")
+NotificationCenterControl.recordTapHandledForTesting(at: 200.0)
+check(!NotificationCenterControl.consumeTapHandled(now: 200.5), "stale tap record beyond window expires")
+NotificationCenterControl.resetTapDedupeForTesting()
 
 print(checked == 0 ? "FAIL nothing was checked" : "checked \(checked) panel-core assertions")
 if failed > 0 {

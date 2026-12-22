@@ -205,8 +205,11 @@ final class DisplayFrameOverlayController {
 
         for screen in screens {
             let key = MenuBarOverlayController.displayKey(for: screen)
-            guard let geometry = DisplayFrameGeometry(screenFrame: screen.frame,
-                                                      visibleFrame: screen.visibleFrame) else {
+            let policy = FullscreenDisplayDetector.marginPolicy(for: screen)
+            guard policy.isEnabled,
+                  let geometry = DisplayFrameGeometry(screenFrame: screen.frame,
+                                                      visibleFrame: screen.visibleFrame,
+                                                      policy: policy) else {
                 windows[key]?.orderOut(nil)
                 windows[key] = nil
                 continue

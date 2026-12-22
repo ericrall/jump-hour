@@ -139,17 +139,34 @@ final class MenuBarOverlayController {
 /// Whether the menu bar is actually on screen. With "Automatically hide and show the menu bar" the
 /// overlays must hide with it; the WindowServer's menu-bar windows are the only public signal.
 enum MenuBarVisibility {
+    private static let keyOwnerName = Unmanaged.passUnretained(kCGWindowOwnerName).toOpaque()
+    private static let keyWindowName = Unmanaged.passUnretained(kCGWindowName).toOpaque()
+    private static let keyLayer = Unmanaged.passUnretained(kCGWindowLayer).toOpaque()
+
     static var autoHides: Bool {
         let value = CFPreferencesCopyAppValue("_HIHideMenuBar" as CFString, kCFPreferencesAnyApplication)
         return (value as? Bool) ?? false
     }
 
     static func isVisible() -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-                as? [[String: Any]] else { return true }
-        return list.contains { info in
-            (info[kCGWindowOwnerName as String] as? String) == "Window Server"
-                && (info[kCGWindowName as String] as? String) == "Menubar"
+        guard let cfList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) else { return true }
+        let count = CFArrayGetCount(cfList)
+        for i in 0..<count {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(cfList, i), to: CFDictionary.self)
+            guard let rawLayer = CFDictionaryGetValue(dict, keyLayer) else { continue }
+            let layer = Unmanaged<NSNumber>.fromOpaque(rawLayer).takeUnretainedValue().intValue
+            guard layer == 24 else { continue }
+            guard let rawOwner = CFDictionaryGetValue(dict, keyOwnerName),
+                  let rawName = CFDictionaryGetValue(dict, keyWindowName) else { continue }
+            let owner = Unmanaged<CFString>.fromOpaque(rawOwner).takeUnretainedValue() as String
+            let name = Unmanaged<CFString>.fromOpaque(rawName).takeUnretainedValue() as String
+            if owner == "Window Server" && name == "Menubar" {
+                return true
+            }
         }
+        return false
     }
 }

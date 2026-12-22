@@ -1,5 +1,212 @@
 import AppKit
 
+#if !MAS_HELPER
+/// Runs a session-level `.listenOnly` `CGEventTap` on a dedicated `.userInteractive` thread so
+/// plain-clicking the menu-bar icon toggles Notification Center directly at `leftMouseDown`
+/// (~0.3 ms) without waiting for AppKit / `MenuBarAgent` delivery or main-thread stalls, while
+/// also tracking `⌘-click` vs `⌘-drag` upstream of `MenuBarAgent`.
+final class StatusItemClickTap {
+    struct Snapshot {
+        var hitRects: [CGRect] = []
+        var panelVisible = false
+        var plainClickEnabled = false
+        var animation: NotificationCenterAnimation = .slide
+    }
+
+    private let lock = NSLock()
+    private var snapshot = Snapshot()
+    private var commandClickTracker = StatusItemCommandClick()
+    private let ownPID = ProcessInfo.processInfo.processIdentifier
+    private let onCommandAction: (StatusItemCommandClick.Action) -> Void
+
+    private var thread: Thread?
+    private var runLoop: CFRunLoop?
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var stopped = false
+
+    init(onCommandAction: @escaping (StatusItemCommandClick.Action) -> Void) {
+        self.onCommandAction = onCommandAction
+    }
+
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return thread != nil && !stopped
+    }
+
+    func updateSnapshot(_ next: Snapshot) {
+        lock.lock()
+        snapshot = next
+        lock.unlock()
+    }
+
+    func resetCommandClick() {
+        lock.lock()
+        commandClickTracker.reset()
+        lock.unlock()
+    }
+
+    @discardableResult
+    func start() -> Bool {
+        lock.lock()
+        if thread != nil && !stopped {
+            lock.unlock()
+            return true
+        }
+        stopped = false
+        lock.unlock()
+
+        let ready = DispatchSemaphore(value: 0)
+        var startedOK = false
+
+        let worker = Thread { [weak self] in
+            guard let self else {
+                ready.signal()
+                return
+            }
+            let mask: CGEventMask =
+                (1 << CGEventType.leftMouseDown.rawValue) |
+                (1 << CGEventType.leftMouseDragged.rawValue) |
+                (1 << CGEventType.leftMouseUp.rawValue)
+            let userInfo = Unmanaged.passUnretained(self).toOpaque()
+            let callback: CGEventTapCallBack = { _, type, event, refcon in
+                guard let refcon else { return Unmanaged.passUnretained(event) }
+                let owner = Unmanaged<StatusItemClickTap>.fromOpaque(refcon).takeUnretainedValue()
+                owner.handle(type: type, event: event)
+                return Unmanaged.passUnretained(event)
+            }
+            guard let machPort = CGEvent.tapCreate(tap: .cgSessionEventTap,
+                                                   place: .headInsertEventTap,
+                                                   options: .listenOnly,
+                                                   eventsOfInterest: mask,
+                                                   callback: callback,
+                                                   userInfo: userInfo),
+                  let cfSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, machPort, 0) else {
+                self.lock.lock()
+                self.thread = nil
+                self.stopped = true
+                self.lock.unlock()
+                ready.signal()
+                return
+            }
+
+            let rl = CFRunLoopGetCurrent()
+            self.lock.lock()
+            if self.stopped {
+                self.lock.unlock()
+                CFMachPortInvalidate(machPort)
+                ready.signal()
+                return
+            }
+            self.tap = machPort
+            self.source = cfSource
+            self.runLoop = rl
+            self.lock.unlock()
+
+            CFRunLoopAddSource(rl, cfSource, .commonModes)
+            CGEvent.tapEnable(tap: machPort, enable: true)
+            startedOK = true
+            ready.signal()
+
+            CFRunLoopRun()
+
+            CGEvent.tapEnable(tap: machPort, enable: false)
+            CFRunLoopRemoveSource(rl, cfSource, .commonModes)
+            CFMachPortInvalidate(machPort)
+            self.lock.lock()
+            self.tap = nil
+            self.source = nil
+            self.runLoop = nil
+            self.thread = nil
+            self.lock.unlock()
+        }
+        worker.name = "com.theralls.hourring.clicktap"
+        worker.qualityOfService = .userInteractive
+        lock.lock()
+        thread = worker
+        lock.unlock()
+        worker.start()
+        ready.wait()
+        return startedOK
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let rl = runLoop
+        commandClickTracker.reset()
+        lock.unlock()
+        if let rl {
+            CFRunLoopStop(rl)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func handle(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            lock.lock()
+            let currentTap = tap
+            lock.unlock()
+            if let currentTap {
+                CGEvent.tapEnable(tap: currentTap, enable: true)
+            }
+            return
+        }
+
+        let location = event.location
+        switch type {
+        case .leftMouseDown:
+            let flags = event.flags
+            let hasCommand = flags.contains(.maskCommand) && !flags.contains(.maskControl)
+            let hasAnyModifier = !flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty
+
+            lock.lock()
+            let snap = snapshot
+            if hasCommand {
+                commandClickTracker.mouseDown(at: location,
+                                              hasCommand: true,
+                                              inHitRects: snap.hitRects,
+                                              panelOpen: snap.panelVisible)
+                lock.unlock()
+                return
+            }
+            commandClickTracker.reset()
+            let shouldTriggerNC = !hasAnyModifier
+                && snap.plainClickEnabled
+                && !snap.panelVisible
+                && snap.hitRects.contains(where: { $0.contains(location) })
+            lock.unlock()
+
+            if shouldTriggerNC {
+                NotificationCenterControl.handleTapPrimaryClick(at: location,
+                                                                ownPID: ownPID,
+                                                                animation: snap.animation)
+            }
+
+        case .leftMouseDragged:
+            lock.lock()
+            commandClickTracker.mouseDragged(to: location)
+            lock.unlock()
+
+        case .leftMouseUp:
+            lock.lock()
+            let action = commandClickTracker.mouseUp(at: location)
+            lock.unlock()
+            if action != .none {
+                onCommandAction(action)
+            }
+
+        default:
+            break
+        }
+    }
+}
+#endif
+
 /// Owns the menu-bar item: the icon, the panel it opens, and the once-a-minute redraw.
 @MainActor
 final class StatusItemController: NSObject {
@@ -14,9 +221,10 @@ final class StatusItemController: NSObject {
     private let screenCorners = ScreenCornerOverlayController()
     private var positionTimer: Timer?
     private var lastReportedGap: CGFloat?
-    private var commandClickTap: CFMachPort?
-    private var commandClickSource: CFRunLoopSource?
-    private var commandClickTracker = StatusItemCommandClick()
+    #if !MAS_HELPER
+    private var clickTap: StatusItemClickTap?
+    #endif
+    private var statusWindowMoveObserver: NSObjectProtocol?
     var lastIconKey = ""
 
     init(prefs: Preferences) {
@@ -43,6 +251,9 @@ final class StatusItemController: NSObject {
         panelHost = MenuPanelHost(prefs: prefs) { [weak self] in
             self?.refreshForPreferences()
         }
+        panelHost.onVisibilityChange = { [weak self] _ in
+            self?.pushTapSnapshot()
+        }
 
         refresh(force: true)
         syncDisplayFrames()
@@ -54,6 +265,17 @@ final class StatusItemController: NSObject {
         }
         #endif
         syncCommandClickMonitor()
+        // Populate hit rects once the system finishes placing the status-bar button window.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.observeStatusWindowMove()
+            self?.pushTapSnapshot()
+            if self?.statusItemCGHitRects().isEmpty == true {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    self?.observeStatusWindowMove()
+                    self?.pushTapSnapshot()
+                }
+            }
+        }
         scheduleTick()
         observeEnvironment()
     }
@@ -62,13 +284,16 @@ final class StatusItemController: NSObject {
     /// `Hide System Clock`), or opens jump hour's panel otherwise.
     private func handlePrimaryClick() {
         if prefs.clickOpensNotificationCenter && NotificationCenterControl.isAvailable {
-            if commandClickTap == nil { syncCommandClickMonitor() }
+            syncCommandClickMonitor()
+            pushTapSnapshot()
             if panelHost.isVisible {
                 panelHost.hide()
                 return
             }
-            let wasOpen = NotificationCenterControl.isNotificationCenterOpen()
-            if NotificationCenterControl.toggle(wasOpenAtClick: wasOpen) {
+            if NotificationCenterControl.consumeTapHandled() {
+                return
+            }
+            if NotificationCenterControl.toggle(animation: prefs.notificationCenterAnimation) {
                 return
             }
         }
@@ -76,7 +301,9 @@ final class StatusItemController: NSObject {
     }
 
     private func handleSecondaryClick() {
-        commandClickTracker.reset()
+        #if !MAS_HELPER
+        clickTap?.resetCommandClick()
+        #endif
         togglePanel()
     }
 
@@ -86,98 +313,70 @@ final class StatusItemController: NSObject {
         panelHost.toggle(relativeTo: button)
     }
 
-    /// On macOS 27, `MenuBarAgent` intercepts `⌘-leftMouseDown` on menu-bar status items before
-    /// AppKit delivers the event to `NSStatusBarWindow` (so local monitors never see it). A
-    /// session-level `.listenOnly` `CGEventTap` observes `⌘-click` upstream of `MenuBarAgent`
-    /// without altering or blocking any event, letting a stationary `⌘-click` open `jump hour`'s
-    /// settings panel while `⌘-drag` continues to reorder menu-bar icons natively.
+    /// Runs the dedicated-thread `.listenOnly` `CGEventTap` whenever click-to-Notification-Center
+    /// is enabled so plain clicks fire immediately at `leftMouseDown` and `⌘-click` opens the panel
+    /// upstream of `MenuBarAgent` while `⌘-drag` reorders menu-bar icons natively.
     private func syncCommandClickMonitor() {
         #if !MAS_HELPER
         let shouldMonitor = prefs.clickOpensNotificationCenter && NotificationCenterControl.isAvailable
-        if shouldMonitor, commandClickTap == nil {
-            let mask: CGEventMask =
-                (1 << CGEventType.leftMouseDown.rawValue) |
-                (1 << CGEventType.leftMouseDragged.rawValue) |
-                (1 << CGEventType.leftMouseUp.rawValue)
-            let userInfo = Unmanaged.passUnretained(self).toOpaque()
-            let callback: CGEventTapCallBack = { _, type, event, refcon in
-                guard let refcon else { return Unmanaged.passUnretained(event) }
-                let controller = Unmanaged<StatusItemController>.fromOpaque(refcon).takeUnretainedValue()
-                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    MainActor.assumeIsolated {
-                        if let tap = controller.commandClickTap {
-                            CGEvent.tapEnable(tap: tap, enable: true)
+        if shouldMonitor {
+            if clickTap == nil {
+                let tap = StatusItemClickTap { [weak self] action in
+                    // Let MenuBarAgent finish handling the ⌘-mouseUp before activating jump hour's panel.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+                        guard let self, let button = self.item.button else { return }
+                        switch action {
+                        case .openPanel:
+                            if !self.panelHost.isVisible {
+                                self.panelHost.show(relativeTo: button)
+                            }
+                        case .closePanel:
+                            self.panelHost.hide()
+                        case .none:
+                            break
                         }
                     }
-                    return Unmanaged.passUnretained(event)
                 }
-                MainActor.assumeIsolated {
-                    controller.handleCommandClickCGEvent(type: type, event: event)
-                }
-                return Unmanaged.passUnretained(event)
+                clickTap = tap
             }
-            guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap,
-                                              place: .headInsertEventTap,
-                                              options: .listenOnly,
-                                              eventsOfInterest: mask,
-                                              callback: callback,
-                                              userInfo: userInfo) else {
-                return
+            pushTapSnapshot()
+            if clickTap?.isRunning == false {
+                _ = clickTap?.start()
+                NotificationCenterControl.warmCaches()
             }
-            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            commandClickTap = tap
-            commandClickSource = source
-        } else if !shouldMonitor {
+        } else {
             tearDownCommandClickTap()
         }
         #endif
     }
 
     private func tearDownCommandClickTap() {
-        if let tap = commandClickTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-            commandClickTap = nil
-        }
-        if let source = commandClickSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            commandClickSource = nil
-        }
-        commandClickTracker.reset()
+        #if !MAS_HELPER
+        clickTap?.stop()
+        clickTap = nil
+        #endif
     }
 
-    private func handleCommandClickCGEvent(type: CGEventType, event: CGEvent) {
-        let location = event.location
-        switch type {
-        case .leftMouseDown:
-            let hasCommand = event.flags.contains(.maskCommand) && !event.flags.contains(.maskControl)
-            commandClickTracker.mouseDown(at: location,
-                                          hasCommand: hasCommand,
-                                          inHitRects: statusItemCGHitRects(),
-                                          panelOpen: panelHost.isVisible)
-        case .leftMouseDragged:
-            commandClickTracker.mouseDragged(to: location)
-        case .leftMouseUp:
-            let action = commandClickTracker.mouseUp(at: location)
-            guard action != .none else { return }
-            // Let MenuBarAgent finish handling the ⌘-mouseUp before activating jump hour's panel.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
-                guard let self, let button = self.item.button else { return }
-                switch action {
-                case .openPanel:
-                    if !self.panelHost.isVisible {
-                        self.panelHost.show(relativeTo: button)
-                    }
-                case .closePanel:
-                    self.panelHost.hide()
-                case .none:
-                    break
-                }
-            }
-        default:
-            break
+    private func pushTapSnapshot() {
+        #if !MAS_HELPER
+        guard let clickTap else { return }
+        clickTap.updateSnapshot(StatusItemClickTap.Snapshot(
+            hitRects: statusItemCGHitRects(),
+            panelVisible: panelHost.isVisible,
+            plainClickEnabled: prefs.clickOpensNotificationCenter && NotificationCenterControl.isAvailable,
+            animation: prefs.notificationCenterAnimation
+        ))
+        #endif
+    }
+
+    private func observeStatusWindowMove() {
+        guard statusWindowMoveObserver == nil, let window = item.button?.window else { return }
+        statusWindowMoveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.pushTapSnapshot() }
         }
     }
 
@@ -235,6 +434,8 @@ final class StatusItemController: NSObject {
         let time = Self.timeString(now, use24Hour: prefs.iconUse24Hour)
         item.button?.toolTip = time
         item.button?.setAccessibilityLabel(time)
+        observeStatusWindowMove()
+        pushTapSnapshot()
     }
 
     /// The single icon inside the status item: what every display clones, clipped to the tile.
@@ -439,6 +640,10 @@ final class StatusItemController: NSObject {
         #if !MAS_HELPER
         WindowMarginGuard.shared.onFullscreenDisplaysChanged = nil
         #endif
+        if let statusWindowMoveObserver {
+            NotificationCenter.default.removeObserver(statusWindowMoveObserver)
+            self.statusWindowMoveObserver = nil
+        }
         tearDownCommandClickTap()
         overlays.removeAll()
         displayFrames.tearDown()

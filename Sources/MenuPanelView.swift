@@ -382,11 +382,28 @@ struct MenuPanelView: View {
                     .fill(PanelPalette.hairline)
                     .frame(height: 1)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     settingRow("Click opens Notification Center") {
                         PanelSwitch(label: "Click opens Notification Center",
                                     isOn: Binding(get: { state.clickOpensNotificationCenter },
                                                   set: { model.setClickOpensNotificationCenter($0) }))
+                    }
+
+                    if state.clickOpensNotificationCenter {
+                        settingRow("Animation") {
+                            PanelSegmented(
+                                options: NotificationCenterAnimation.allCases.map { ($0.title, $0) },
+                                selection: state.notificationCenterAnimation,
+                                onSelect: { model.setNotificationCenterAnimation($0) }
+                            )
+                        }
+                        .padding(.leading, 10)
+                        .padding(.vertical, 1)
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(PanelPalette.hairline)
+                                .frame(width: 1)
+                        }
                     }
 
                     Text("⌘-click or right-click opens jump hour.")

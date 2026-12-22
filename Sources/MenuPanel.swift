@@ -97,6 +97,8 @@ final class MenuPanelHost {
 
     private var currentButton: NSStatusBarButton?
     private var hideAppRequested = true
+    /// Called whenever the panel becomes visible or hides so off-main-thread click taps stay in sync.
+    var onVisibilityChange: ((Bool) -> Void)?
 
     var isVisible: Bool { panel.isVisible }
 
@@ -128,6 +130,7 @@ final class MenuPanelHost {
         panel.invalidateShadow()
         NSApp.activate(ignoringOtherApps: true)
         activated = true
+        onVisibilityChange?(true)
         panel.makeKeyAndOrderFront(nil)
         // Never highlight a control with an unsolicited keyboard focus ring when opened by mouse.
         panel.makeFirstResponder(nil)
@@ -170,6 +173,7 @@ final class MenuPanelHost {
         }
         activated = false
         hideAppRequested = false
+        onVisibilityChange?(false)
     }
 
     // MARK: - Clock

@@ -45,6 +45,7 @@ final class MenuPanelModel: NSObject, ObservableObject {
         var clockAvailable = false
         var clockHidden = false
         var clickOpensNotificationCenter = false
+        var notificationCenterAnimation: NotificationCenterAnimation = .slide
         var notificationCenterAvailable = false
         var notificationCenterTrusted = true
         var loginEnabled = false
@@ -114,6 +115,7 @@ final class MenuPanelModel: NSObject, ObservableObject {
         next.clockAvailable = SystemClockControl.isAvailable
         next.clockHidden = SystemClockControl.isClockHidden
         next.clickOpensNotificationCenter = prefs.clickOpensNotificationCenter
+        next.notificationCenterAnimation = prefs.notificationCenterAnimation
         next.notificationCenterAvailable = NotificationCenterControl.isAvailable
         next.notificationCenterTrusted = NotificationCenterControl.isTrusted
         next.loginEnabled = LaunchAtLogin.isEnabled
@@ -304,6 +306,12 @@ final class MenuPanelModel: NSObject, ObservableObject {
             NSApp.activate(ignoringOtherApps: true)
             _ = NotificationCenterControl.requestAccess()
         }
+        changed()
+    }
+
+    func setNotificationCenterAnimation(_ animation: NotificationCenterAnimation) {
+        guard NotificationCenterControl.isAvailable else { return }
+        prefs.notificationCenterAnimation = animation
         changed()
     }
 

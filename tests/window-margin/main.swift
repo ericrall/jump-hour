@@ -493,6 +493,26 @@ _ = grace.update(fullscreenKeys: [], now: 11.1)
 check(grace.update(fullscreenKeys: ["builtin"], now: 11.2) == ["builtin"],
       "re-entering during grace keeps display suppressed")
 
+// 11. Screen Sharing Virtual Display portrait (.bottomOnly) and landscape (.none) margin plans.
+let virtualPortraitAX = rect(0, 31, 540, 967)
+let virtualPortraitPlan = WindowMarginPlan(visibleFrame: virtualPortraitAX, policy: .bottomOnly)
+check(virtualPortraitPlan.safeFrame == rect(0, 31, 540, 947),
+      "portrait virtual display safeFrame keeps full 540 pt width and 20 pt bottom margin")
+check(virtualPortraitPlan.adjustedFrame(for: rect(0, 31, 540, 967)) == rect(0, 31, 540, 947),
+      "portrait virtual display trims only bottom of full-width window, leaving sides edge-to-edge")
+check(virtualPortraitPlan.adjustedFrame(for: rect(0, 31, 540, 947)) == nil,
+      "full-width portrait window with 20 pt bottom margin is already satisfied")
+check(virtualPortraitPlan.adjustedFrame(for: rect(0, 331, 500, 667)) == rect(0, 331, 500, 647),
+      "bottom-snapped flush-left window trims bottom 20 pt without adding left margin")
+check(virtualPortraitPlan.adjustedFrame(for: rect(20, 331, 500, 667)) == rect(20, 311, 500, 667),
+      "floating window nudges up 20 pt without adding horizontal margin")
+
+let virtualLandscapePlan = WindowMarginPlan(visibleFrame: rect(0, 31, 998, 509), policy: .none)
+check(virtualLandscapePlan.safeFrame == nil,
+      "landscape virtual display disables margin safeFrame completely")
+check(virtualLandscapePlan.adjustedFrame(for: rect(0, 31, 998, 509)) == nil,
+      "landscape virtual display never clamps windows")
+
 print("\(checked - failed)/\(checked) window-margin checks passed")
 if failed > 0 {
     exit(1)

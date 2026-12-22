@@ -28,18 +28,23 @@ struct DisplayFrameGeometry: Equatable {
     /// Measured menu-bar thickness at the top of the display (`0` when auto-hidden).
     let barHeight: CGFloat
 
-    /// Computes the display frame geometry for one screen, or `nil` if the display is too small
-    /// to leave a valid `WindowMarginPlan.safeFrame`.
+    /// Computes the display frame geometry for one screen, or `nil` if margins are disabled
+    /// (`.none`) or the display is too small to leave a valid `WindowMarginPlan.safeFrame`.
     init?(screenFrame: CGRect,
           visibleFrame: CGRect,
-          margin: CGFloat = WindowMarginPlan.targetMargin,
+          horizontalMargin: CGFloat = WindowMarginPlan.targetMargin,
+          bottomMargin: CGFloat = WindowMarginPlan.targetMargin,
           cornerRadius: CGFloat = DisplayFrameGeometry.defaultCornerRadius) {
+        let hMargin = max(0, horizontalMargin)
+        let bMargin = max(0, bottomMargin)
+        guard hMargin > 0 || bMargin > 0 else { return nil }
+
         let barHeight = max(0, screenFrame.maxY - visibleFrame.maxY)
         let windowHeight = screenFrame.height - barHeight
         guard screenFrame.width > 0, windowHeight > 0 else { return nil }
 
-        let safeWidth = visibleFrame.width - 2 * margin
-        let safeHeight = visibleFrame.height - margin
+        let safeWidth = visibleFrame.width - 2 * hMargin
+        let safeHeight = visibleFrame.height - bMargin
         guard safeWidth >= WindowMarginPlan.minimumSide,
               safeHeight >= WindowMarginPlan.minimumSide else { return nil }
 
@@ -50,11 +55,11 @@ struct DisplayFrameGeometry: Equatable {
             height: windowHeight
         )
 
-        // Safe rect in Cocoa screen coords: `margin` inset on left, right, and bottom of
-        // `visibleFrame`, top flush with `visibleFrame.maxY` (bottom of the menu bar).
+        // Safe rect in Cocoa screen coords: `hMargin` inset on left and right, `bMargin` on bottom
+        // of `visibleFrame`, top flush with `visibleFrame.maxY` (bottom of the menu bar).
         let safeCocoa = CGRect(
-            x: visibleFrame.minX + margin,
-            y: visibleFrame.minY + margin,
+            x: visibleFrame.minX + hMargin,
+            y: visibleFrame.minY + bMargin,
             width: safeWidth,
             height: safeHeight
         )
@@ -72,6 +77,28 @@ struct DisplayFrameGeometry: Equatable {
         self.cutoutRect = cutout
         self.cornerRadius = max(0, min(cornerRadius, maxRadius))
         self.barHeight = barHeight
+    }
+
+    init?(screenFrame: CGRect,
+          visibleFrame: CGRect,
+          margin: CGFloat,
+          cornerRadius: CGFloat = DisplayFrameGeometry.defaultCornerRadius) {
+        self.init(screenFrame: screenFrame,
+                  visibleFrame: visibleFrame,
+                  horizontalMargin: margin,
+                  bottomMargin: margin,
+                  cornerRadius: cornerRadius)
+    }
+
+    init?(screenFrame: CGRect,
+          visibleFrame: CGRect,
+          policy: DisplayMarginPolicy,
+          cornerRadius: CGFloat = DisplayFrameGeometry.defaultCornerRadius) {
+        self.init(screenFrame: screenFrame,
+                  visibleFrame: visibleFrame,
+                  horizontalMargin: policy.horizontalMargin,
+                  bottomMargin: policy.bottomMargin,
+                  cornerRadius: cornerRadius)
     }
 
     /// Position of the full desktop wallpaper inside `windowFrame`-local coordinates so image

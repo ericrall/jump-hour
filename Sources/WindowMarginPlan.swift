@@ -1,5 +1,64 @@
 import CoreGraphics
 
+/// Per-display margin and display-frame policy.
+///
+/// Physical displays keep the full 20 pt left, right, and bottom margins (`.full`).
+/// Apple's High-Performance Screen Sharing Virtual Display adapts automatically to the remote
+/// device's orientation:
+/// - **Portrait** (`height > width`, e.g. iOS portrait): turns off the left and right side margins
+///   and frame bars (`.bottomOnly`: 0 pt sides, 20 pt bottom) so tight screens keep full width.
+/// - **Landscape** (`width >= height`, e.g. rotated iOS landscape): turns off the frame and window
+///   margins completely (`.none`).
+enum DisplayMarginPolicy: Equatable {
+    case full
+    case bottomOnly
+    case none
+
+    var horizontalMargin: CGFloat {
+        switch self {
+        case .full: return WindowMarginPlan.targetMargin
+        case .bottomOnly, .none: return 0
+        }
+    }
+
+    var bottomMargin: CGFloat {
+        switch self {
+        case .full, .bottomOnly: return WindowMarginPlan.targetMargin
+        case .none: return 0
+        }
+    }
+
+    var isEnabled: Bool { self != .none }
+
+    /// CoreGraphics display signature of macOS High-Performance Screen Sharing's virtual display:
+    /// vendor `0x6161706c` (`"aapl"`), model `0x1234`, serial `0x6d767300..0x6d7673ff` (`"mvs\0"`).
+    static let screenSharingVirtualVendor: UInt32 = 0x6161_706c
+    static let screenSharingVirtualModel: UInt32 = 0x1234
+    static let screenSharingVirtualSerialPrefix: UInt32 = 0x6d76_7300
+    static let screenSharingVirtualSerialMask: UInt32 = 0xFFFF_FF00
+
+    /// True when the display metadata identifies a High-Performance Screen Sharing Virtual Display.
+    static func isScreenSharingVirtualDisplay(localizedName: String,
+                                              vendorNumber: UInt32,
+                                              modelNumber: UInt32,
+                                              serialNumber: UInt32,
+                                              isBuiltin: Bool) -> Bool {
+        guard !isBuiltin else { return false }
+        let matchesAppleMVD = vendorNumber == screenSharingVirtualVendor
+            && modelNumber == screenSharingVirtualModel
+            && (serialNumber & screenSharingVirtualSerialMask) == screenSharingVirtualSerialPrefix
+        if matchesAppleMVD { return true }
+        let lower = localizedName.lowercased()
+        return lower.contains("screen sharing") && lower.contains("virtual")
+    }
+
+    /// Resolves the display's margin & frame policy from its dimensions and virtual-display status.
+    static func resolve(screenSize: CGSize, isScreenSharingVirtual: Bool) -> DisplayMarginPolicy {
+        guard isScreenSharingVirtual else { return .full }
+        return screenSize.height > screenSize.width ? .bottomOnly : .none
+    }
+}
+
 /// Pure geometry for enforcing 20 pt left, right, and bottom window margins (with the top edge
 /// flush against the menu bar) on every standard window on a display.
 ///
@@ -32,18 +91,36 @@ struct WindowMarginPlan {
     /// primary display, y increasing downward.
     let visibleFrame: CGRect
 
-    init(visibleFrame: CGRect) {
+    /// Left and right margin enforced on this display (`0` when sides are disabled).
+    let horizontalMargin: CGFloat
+
+    /// Bottom margin enforced on this display (`0` when disabled).
+    let bottomMargin: CGFloat
+
+    init(visibleFrame: CGRect,
+         horizontalMargin: CGFloat = WindowMarginPlan.targetMargin,
+         bottomMargin: CGFloat = WindowMarginPlan.targetMargin) {
         self.visibleFrame = visibleFrame
+        self.horizontalMargin = max(0, horizontalMargin)
+        self.bottomMargin = max(0, bottomMargin)
     }
 
-    /// The safe area inside which every managed window must sit: `targetMargin` inset on left,
-    /// right, and bottom, top flush with `visibleFrame.minY`. Nil if the display is too small.
+    init(visibleFrame: CGRect, policy: DisplayMarginPolicy) {
+        self.init(visibleFrame: visibleFrame,
+                  horizontalMargin: policy.horizontalMargin,
+                  bottomMargin: policy.bottomMargin)
+    }
+
+    /// The safe area inside which every managed window must sit: `horizontalMargin` inset on left
+    /// and right, `bottomMargin` on bottom, top flush with `visibleFrame.minY`. Nil if disabled or
+    /// the display is too small.
     var safeFrame: CGRect? {
-        let width = visibleFrame.width - 2 * Self.targetMargin
-        let height = visibleFrame.height - Self.targetMargin
+        guard horizontalMargin > 0 || bottomMargin > 0 else { return nil }
+        let width = visibleFrame.width - 2 * horizontalMargin
+        let height = visibleFrame.height - bottomMargin
         guard width >= Self.minimumSide, height >= Self.minimumSide else { return nil }
         return CGRect(
-            x: visibleFrame.minX + Self.targetMargin,
+            x: visibleFrame.minX + horizontalMargin,
             y: visibleFrame.minY,
             width: width,
             height: height
@@ -98,13 +175,17 @@ struct WindowMarginPlan {
 
         let nearTop = window.minY >= visibleFrame.minY - Self.overshootAllowance
             && window.minY <= visibleFrame.minY + Self.tileSnapBand
-        let nearBottom = window.maxY >= visibleFrame.maxY - Self.targetMargin
+        let nearBottom = bottomMargin > 0
+            && window.maxY >= visibleFrame.maxY - bottomMargin
             && window.maxY <= visibleFrame.maxY + Self.overshootAllowance
-        let nearLeftEdge = window.minX >= visibleFrame.minX - Self.overshootAllowance
+        let nearLeftEdge = horizontalMargin > 0
+            && window.minX >= visibleFrame.minX - Self.overshootAllowance
             && window.minX < safe.minX - tol
-        let nearRightEdge = window.maxX <= visibleFrame.maxX + Self.overshootAllowance
+        let nearRightEdge = horizontalMargin > 0
+            && window.maxX <= visibleFrame.maxX + Self.overshootAllowance
             && window.maxX > safe.maxX + tol
-        let nearBottomEdge = window.maxY <= visibleFrame.maxY + Self.overshootAllowance
+        let nearBottomEdge = bottomMargin > 0
+            && window.maxY <= visibleFrame.maxY + Self.overshootAllowance
             && window.maxY > safe.maxY + tol
 
         // --- Horizontal ---
