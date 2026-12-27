@@ -119,12 +119,48 @@ check(laptop.adjustedFrame(for: rect(0, 30, 150, 600)) == nil,
 check(laptop.adjustedFrame(for: rect(20, 30, 700, 150)) == nil,
       "tiny short utility window (< 200 pt) is left untouched")
 
-// MARK: - Pin detection
+// MARK: - Pin detection & target matching
 
 check(laptop.mayBeSystemPinned(rect(0, 30, 1352, 848)), "fill window may be system-pinned")
 check(laptop.mayBeSystemPinned(rect(0, 30, 676, 848)), "left-half tile may be system-pinned")
 check(laptop.mayBeSystemPinned(rect(676, 30, 676, 848)), "right-half tile may be system-pinned")
 check(!laptop.mayBeSystemPinned(rect(347, 250, 721, 636)), "floating window is not system-pinned")
+
+// iMac Pro 5K (2560x1440, visibleAX=(0, 31, 2560, 1409), safeAX=(20, 31, 2520, 1389)):
+check(main.mayBeSystemPinned(rect(0, 31, 2560, 1409)),
+      "iMac Pro full Fill (0, 31, 2560x1409) may be system-pinned")
+check(main.mayBeSystemPinned(rect(20, 31, 2520, 1409)),
+      "horizontally-inset vertically-pinned window (20, 31, 2520x1409) may be system-pinned")
+check(main.mayBeSystemPinned(rect(696, 31, 669, 1409)),
+      "centered full-height window (696, 31, 669x1409) may be system-pinned")
+check(!main.mayBeSystemPinned(rect(20, 31, 2520, 1389)),
+      "already-clamped safe window (20, 31, 2520x1389) is not system-pinned")
+check(!main.mayBeSystemPinned(rect(20, 592, 1312, 828)),
+      "non-full-height floating window (20, 592, 1312x828) is not system-pinned")
+
+let noMarginPlan = WindowMarginPlan(visibleFrame: mainAX, policy: .none)
+check(!noMarginPlan.mayBeSystemPinned(rect(0, 31, 2560, 1409)),
+      "display with .none policy (bottomMargin == 0) is never system-pinned")
+
+let bottomOnlyPinPlan = WindowMarginPlan(visibleFrame: rect(0, 31, 540, 967), policy: .bottomOnly)
+check(bottomOnlyPinPlan.mayBeSystemPinned(rect(0, 31, 540, 967)),
+      "bottomOnly display still detects full-height vertical pin")
+check(!bottomOnlyPinPlan.mayBeSystemPinned(rect(0, 31, 540, 947)),
+      "bottomOnly display clamped window is not system-pinned")
+
+let fillTarget = rect(20, 31, 2520, 1389)
+check(main.matchesTarget(rect(20, 31, 2520, 1389), target: fillTarget),
+      "matchesTarget accepts exact safe target")
+check(main.matchesTarget(rect(20, 31, 2512, 1380), target: fillTarget),
+      "matchesTarget allows minor character-grid rounding within safeFrame")
+check(!main.matchesTarget(rect(262, 90, 1952, 1293), target: fillTarget),
+      "matchesTarget rejects collapsed centered window vs Fill target")
+check(!main.matchesTarget(rect(20, 31, 2520, 1409), target: fillTarget),
+      "matchesTarget rejects bottom-violating window even when size diff <= sizeTolerance")
+check(!main.matchesTarget(rect(35, 31, 2505, 1389), target: fillTarget),
+      "matchesTarget rejects origin drift beyond originTolerance")
+check(!main.matchesTarget(rect(20, 31, 2490, 1389), target: fillTarget),
+      "matchesTarget rejects width shrink beyond sizeTolerance")
 
 // MARK: - Multi-display & small displays
 

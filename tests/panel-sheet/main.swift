@@ -59,7 +59,7 @@ func render(prefs: Preferences, barIsDark: Bool, now: Date = fixed,
 let output = CommandLine.arguments.dropFirst().first ?? "/tmp"
 let directory = URL(fileURLWithPath: output)
 
-func write(_ image: NSImage?, _ name: String) {
+func write(_ image: NSImage?, _ name: String, maxHeight: CGFloat = 640) {
     guard let image,
           let tiff = image.tiffRepresentation,
           let rep = NSBitmapImageRep(data: tiff),
@@ -73,8 +73,8 @@ func write(_ image: NSImage?, _ name: String) {
         try png.write(to: destination)
         print("wrote \(destination.path) (\(rep.pixelsWide)x\(rep.pixelsHigh))")
         let ptHeight = CGFloat(rep.pixelsHigh) / 2.0
-        if ptHeight > 640 {
-            print("FAIL \(name) height \(ptHeight) pt exceeds 640 pt compact budget")
+        if ptHeight > maxHeight {
+            print("FAIL \(name) height \(ptHeight) pt exceeds \(Int(maxHeight)) pt budget")
             exit(1)
         }
         if let cornerAlpha = rep.colorAt(x: 0, y: 0)?.alphaComponent, cornerAlpha > 0.001 {
@@ -122,4 +122,5 @@ ncDefaults.set(true, forKey: "perDisplayIcons")
 ncDefaults.set(true, forKey: "clickOpensNotificationCenter")
 let ncPrefs = Preferences(defaults: ncDefaults)
 write(MainActor.assumeIsolated { render(prefs: ncPrefs, barIsDark: true, now: noon, tab: .menuBar) },
-      "menu-panel-nc-expanded.png")
+      "menu-panel-nc-expanded.png",
+      maxHeight: MenuPanelLayout.maxHeight)

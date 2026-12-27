@@ -269,14 +269,29 @@ struct WindowMarginPlan {
         return CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
     }
 
-    /// Whether `window` looks like a system Fill or edge-tile that may have macOS-pinned height
-    /// requiring a Zoom/Center fallback if plain AX writes do not unpin it.
+    /// Whether `window` spans the full vertical extent of `visibleFrame` (top-to-bottom),
+    /// indicating a system Fill or vertical tile whose height macOS may pin even after horizontal
+    /// edges are inset inside `safeFrame`.
     func mayBeSystemPinned(_ window: CGRect) -> Bool {
+        guard bottomMargin > 0 else { return false }
         let nearTop = abs(window.minY - visibleFrame.minY) <= Self.tileSnapBand
         let nearBottom = abs(window.maxY - visibleFrame.maxY) <= Self.tileSnapBand
-        let nearLeft = abs(window.minX - visibleFrame.minX) <= Self.tileSnapBand
-        let nearRight = abs(window.maxX - visibleFrame.maxX) <= Self.tileSnapBand
-        return nearTop && nearBottom && (nearLeft || nearRight)
+        return nearTop && nearBottom
+    }
+
+    /// Whether `actual` sits inside `safeFrame` and closely matches `target` in both origin and
+    /// size. Used after Pass 2 unpinning (`Return to Previous Size` / `Zoom` / `Center`) so a
+    /// window that collapsed to a smaller centered frame is not mistaken for a satisfied Fill/Tile
+    /// target.
+    func matchesTarget(_ actual: CGRect,
+                       target: CGRect,
+                       originTolerance: CGFloat = 12,
+                       sizeTolerance: CGFloat = 24) -> Bool {
+        guard isWithinSafeFrame(actual, tolerance: 2) else { return false }
+        return abs(actual.minX - target.minX) <= originTolerance
+            && abs(actual.minY - target.minY) <= originTolerance
+            && abs(actual.width - target.width) <= sizeTolerance
+            && abs(actual.height - target.height) <= sizeTolerance
     }
 
     /// Convert a Cocoa visible frame (origin bottom-left of the primary display) into the
