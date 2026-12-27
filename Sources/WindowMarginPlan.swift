@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 /// Per-display margin and display-frame policy.
 ///
@@ -86,6 +87,32 @@ struct WindowMarginPlan {
     /// Gap within which an edge is considered snapped/tiled to a screen border (catches 0 pt flush
     /// tiles, macOS's 8 pt "Tiled windows have margins", and near-edge snaps up to 12 pt).
     static let tileSnapBand: CGFloat = 12
+
+    /// Minimum size reduction below `safeFrame` (on at least one axis) required for a frame to
+    /// count as a non-filled window eligible to remember and restore on un-fill.
+    static let nonFilledMarginDelta: CGFloat = 60
+
+    /// Minimum pointer/window travel distance from `safeFrame.origin` required before a same-size
+    /// titlebar drag un-fills the window (ignores small accidental titlebar click jitter).
+    static let dragUnfillMinDistance: CGFloat = 32
+
+    /// Maximum width/height delta allowed for a drag to count as a titlebar move (not a corner
+    /// resize or macOS edge-tile half-snap).
+    static let dragUnfillMaxSizeDelta: CGFloat = 4
+
+    /// Quiet dwell interval at `safeFrame` (and cooldown after a `jump hour` clamp to `safeFrame`)
+    /// required before a `safeFrame -> visibleFrame` Fill jump triggers toggle-off un-fill.
+    static let fillToggleQuietInterval: TimeInterval = 1.2
+
+    /// Guard window after an un-fill during which a macOS `WindowManager` Fill completion bounce
+    /// back to `visibleFrame` (without any intervening mouse click) re-asserts the un-fill target
+    /// instead of clamping back to `safeFrame`.
+    static let unfillBounceGuardInterval: TimeInterval = 1.0
+
+    /// Fallback un-fill dimensions as fractions of `safeFrame` when a window was already filled on
+    /// launch and has no recorded pre-Fill size on the display.
+    static let unfillFallbackWidthFraction: CGFloat = 0.72
+    static let unfillFallbackHeightFraction: CGFloat = 0.78
 
     /// The screen's visible frame in Accessibility coordinates: origin at the top-left of the
     /// primary display, y increasing downward.
@@ -292,6 +319,143 @@ struct WindowMarginPlan {
             && abs(actual.minY - target.minY) <= originTolerance
             && abs(actual.width - target.width) <= sizeTolerance
             && abs(actual.height - target.height) <= sizeTolerance
+    }
+
+    /// Whether `window` sits inside `safeFrame` and fills it (matching origin & size within
+    /// `matchesTarget` tolerances).
+    func isFilledToSafeFrame(_ window: CGRect) -> Bool {
+        guard let safe = safeFrame else { return false }
+        return matchesTarget(window, target: safe)
+    }
+
+    /// Whether `window` spans both the full width and full height of `visibleFrame` within
+    /// `tileSnapBand` — catching both 0 pt macOS Fill `(0, 31, 2560x1409)` and 8 pt tiled-margin
+    /// Fill `(8, 39, 2544x1393)` while returning `false` for left/right/quarter tiles and windows
+    /// already clamped to `safeFrame`.
+    func isSystemFillFrame(_ window: CGRect) -> Bool {
+        guard safeFrame != nil, !isFilledToSafeFrame(window) else { return false }
+        let nearLeft = abs(window.minX - visibleFrame.minX) <= Self.tileSnapBand
+        let nearRight = abs(window.maxX - visibleFrame.maxX) <= Self.tileSnapBand
+        let nearTop = abs(window.minY - visibleFrame.minY) <= Self.tileSnapBand
+        let nearBottom = abs(window.maxY - visibleFrame.maxY) <= Self.tileSnapBand
+        return nearLeft && nearRight && nearTop && nearBottom
+    }
+
+    /// Whether `window` sits inside `safeFrame` and is substantially smaller than `safeFrame`
+    /// (`>= 60 pt` smaller on at least one axis), making it eligible to remember as a window's
+    /// pre-Fill frame.
+    func isNonFilledFrame(_ window: CGRect) -> Bool {
+        guard let safe = safeFrame,
+              window.width >= Self.minimumSide,
+              window.height >= Self.minimumSide,
+              isWithinSafeFrame(window, tolerance: 2) else { return false }
+        return (safe.width - window.width) >= Self.nonFilledMarginDelta
+            || (safe.height - window.height) >= Self.nonFilledMarginDelta
+    }
+
+    /// Computes the target frame for un-filling a window out of `safeFrame` (via titlebar drag-away
+    /// or Fill toggle-off). Always lies strictly inside `safeFrame` and is guaranteed smaller than
+    /// `safeFrame` (falling back to ~72% × 78% of `safeFrame` when `preferred` is absent or too
+    /// large for this display).
+    func unfillFrame(preferred: CGRect?,
+                     anchorOrigin: CGPoint? = nil,
+                     cursorX: CGFloat? = nil) -> CGRect? {
+        guard let safe = safeFrame else { return nil }
+
+        let fallbackW = min(safe.width,
+                            max(Self.minimumSide, (safe.width * Self.unfillFallbackWidthFraction).rounded()))
+        let fallbackH = min(safe.height,
+                            max(Self.minimumSide, (safe.height * Self.unfillFallbackHeightFraction).rounded()))
+
+        var usedPreferredSize = false
+        let width: CGFloat
+        let height: CGFloat
+        if let preferred,
+           preferred.width >= Self.minimumSide,
+           preferred.height >= Self.minimumSide {
+            let clampedW = min(safe.width, preferred.width.rounded())
+            let clampedH = min(safe.height, preferred.height.rounded())
+            let hasNonFilledMargin = (safe.width - clampedW) >= Self.nonFilledMarginDelta
+                || (safe.height - clampedH) >= Self.nonFilledMarginDelta
+            if hasNonFilledMargin {
+                width = clampedW
+                height = clampedH
+                usedPreferredSize = true
+            } else {
+                width = fallbackW
+                height = fallbackH
+            }
+        } else {
+            width = fallbackW
+            height = fallbackH
+        }
+
+        let rawX: CGFloat
+        let rawY: CGFloat
+        if let anchor = anchorOrigin {
+            rawX = cursorX.map { ($0 - width / 2).rounded() } ?? anchor.x.rounded()
+            rawY = anchor.y.rounded()
+        } else if usedPreferredSize,
+                  let preferred,
+                  visibleFrame.contains(CGPoint(x: preferred.midX, y: preferred.midY)) {
+            rawX = preferred.minX.rounded()
+            rawY = preferred.minY.rounded()
+        } else {
+            rawX = (safe.minX + (safe.width - width) / 2).rounded()
+            rawY = (safe.minY + (safe.height - height) / 2).rounded()
+        }
+
+        let x = min(max(rawX, safe.minX), max(safe.minX, safe.maxX - width))
+        let y = min(max(rawY, safe.minY), max(safe.minY, safe.maxY - height))
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    /// Returns the un-fill target frame when a titlebar drag pulled a filled window out of
+    /// `safeFrame` without resizing it, or `nil` when the drag should be handled normally
+    /// (small click jitter `< 32 pt`, corner resize, or macOS edge-tile half-snap where size
+    /// changed by `> 4 pt`).
+    func dragUnfillTarget(dragStart: CGRect,
+                          afterDrag: CGRect,
+                          preferred: CGRect?,
+                          cursorX: CGFloat? = nil) -> CGRect? {
+        guard isFilledToSafeFrame(dragStart) else { return nil }
+        guard abs(afterDrag.width - dragStart.width) <= Self.dragUnfillMaxSizeDelta,
+              abs(afterDrag.height - dragStart.height) <= Self.dragUnfillMaxSizeDelta else {
+            return nil
+        }
+        let dx = afterDrag.minX - dragStart.minX
+        let dy = afterDrag.minY - dragStart.minY
+        guard hypot(dx, dy) >= Self.dragUnfillMinDistance else { return nil }
+        return unfillFrame(preferred: preferred, anchorOrigin: afterDrag.origin, cursorX: cursorX)
+    }
+
+    /// Returns the un-fill target frame when a window that had been sitting quietly at `safeFrame`
+    /// (`>= 1.2 s`, with no `jump hour` clamp in the last `1.2 s`) jumps to macOS's system Fill
+    /// frame (titlebar double-click or `Window > Fill` toggle-off).
+    func fillToggleUnfillTarget(current: CGRect,
+                                safeSettledFor: TimeInterval,
+                                sinceLastClamp: TimeInterval,
+                                preferred: CGRect?) -> CGRect? {
+        guard isSystemFillFrame(current) else { return nil }
+        guard safeSettledFor >= Self.fillToggleQuietInterval,
+              sinceLastClamp >= Self.fillToggleQuietInterval else { return nil }
+        return unfillFrame(preferred: preferred)
+    }
+
+    /// Re-asserts a recent un-fill target when macOS's `WindowManager` Fill completion callback
+    /// bounces the window back to `isSystemFillFrame` within `1.0 s` after an un-fill (with no
+    /// intervening mouse click). Returns `nil` once the guard window expires so an intentional
+    /// subsequent Fill re-fills cleanly to `safeFrame`.
+    func unfillBounceReassertTarget(current: CGRect,
+                                    recentUnfillTarget: CGRect,
+                                    sinceUnfill: TimeInterval) -> CGRect? {
+        guard isSystemFillFrame(current),
+              sinceUnfill >= 0,
+              sinceUnfill <= Self.unfillBounceGuardInterval,
+              isNonFilledFrame(recentUnfillTarget) else {
+            return nil
+        }
+        return recentUnfillTarget
     }
 
     /// Convert a Cocoa visible frame (origin bottom-left of the primary display) into the

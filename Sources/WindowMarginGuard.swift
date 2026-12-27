@@ -73,6 +73,55 @@ final class WindowMarginGuard {
         let plan: WindowMarginPlan
     }
 
+    private struct DisplayFrameRecord {
+        let frame: CGRect
+        let displayKey: String
+    }
+
+    private struct DragReleaseRecord {
+        let startFrame: CGRect
+        let startDisplayKey: String
+        let dropCursorX: CGFloat?
+        let releasedAt: TimeInterval
+    }
+
+    private struct SafeSettledRecord {
+        let displayKey: String
+        let settledAt: TimeInterval
+    }
+
+    private struct RecentUnfillRecord {
+        let target: CGRect
+        let displayKey: String
+        let at: TimeInterval
+    }
+
+    private enum UnfillIntent {
+        case drag(target: CGRect)
+        case fillToggle(target: CGRect, isBounceReassert: Bool = false)
+
+        var target: CGRect {
+            switch self {
+            case .drag(let target), .fillToggle(let target, _): return target
+            }
+        }
+
+        var isBounceReassert: Bool {
+            switch self {
+            case .drag: return false
+            case .fillToggle(_, let isBounce): return isBounce
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .drag: return "unfill-drag"
+            case .fillToggle(_, false): return "unfill-toggle"
+            case .fillToggle(_, true): return "unfill-bounce"
+            }
+        }
+    }
+
     private struct MenuAction {
         let name: String
         let identifiers: Set<String>
@@ -174,6 +223,26 @@ final class WindowMarginGuard {
     /// Last frontmost standard window ID observed in CGWindowList (front-to-back) so in-app window
     /// switches (e.g. Cmd+`) immediately wake a previously deferred non-main window.
     private var lastFrontWindowID: CGWindowID?
+    /// Last settled non-filled frame observed per window (used to restore pre-Fill size on
+    /// titlebar drag-away or Fill toggle-off).
+    private var lastNonFilledFrame: [CGWindowID: DisplayFrameRecord] = [:]
+    /// Latest window bounds observed while the left mouse button was up, used to capture accurate
+    /// pre-drag frames even when a fast drag starts between 75 ms poll ticks.
+    private var lastMouseUpFrames: [CGWindowID: DisplayFrameRecord] = [:]
+    /// Pre-drag window bounds snapshot captured on the rising edge of mouse-down.
+    private var dragStartFrames: [CGWindowID: DisplayFrameRecord] = [:]
+    /// Recently released drag snapshots consumed once each window settles after mouse-up.
+    private var recentDragStart: [CGWindowID: DragReleaseRecord] = [:]
+    /// Uptime since each window has been resting quietly at `safeFrame` (preserved across
+    /// `wasMouseDown` so double-clicking a titlebar can trigger Fill toggle-off).
+    private var safeSettledSince: [CGWindowID: SafeSettledRecord] = [:]
+    /// Last uptime when `jump hour` itself clamped a window to `safeFrame`, preventing a ~0.5 s
+    /// post-clamp macOS Fill bounce from falsely triggering Fill toggle-off.
+    private var lastClampToSafeAt: [CGWindowID: TimeInterval] = [:]
+    /// Short-lived (<= 1.0 s) memory of a just-completed un-fill target so a delayed macOS
+    /// `WindowManager` Fill completion callback (~0.47 s later) re-asserts the un-fill instead of
+    /// snapping back to `safeFrame`. Cleared immediately on any new mouse click.
+    private var recentUnfillTarget: [CGWindowID: RecentUnfillRecord] = [:]
     private var observers: [NSObjectProtocol] = []
 
     private init() {}
@@ -187,6 +256,13 @@ final class WindowMarginGuard {
             self.motionState.removeAll()
             self.backoffs.removeAll()
             self.unpinAttempted.removeAll()
+            self.lastNonFilledFrame.removeAll()
+            self.lastMouseUpFrames.removeAll()
+            self.dragStartFrames.removeAll()
+            self.recentDragStart.removeAll()
+            self.safeSettledSince.removeAll()
+            self.lastClampToSafeAt.removeAll()
+            self.recentUnfillTarget.removeAll()
             self.lastFrontWindowID = nil
             self.fullscreenGrace.reset()
             self.lastNotifiedFullscreen.removeAll()
@@ -212,6 +288,13 @@ final class WindowMarginGuard {
             self.motionState.removeAll()
             self.backoffs.removeAll()
             self.unpinAttempted.removeAll()
+            self.lastNonFilledFrame.removeAll()
+            self.lastMouseUpFrames.removeAll()
+            self.dragStartFrames.removeAll()
+            self.recentDragStart.removeAll()
+            self.safeSettledSince.removeAll()
+            self.lastClampToSafeAt.removeAll()
+            self.recentUnfillTarget.removeAll()
             self.lastFrontWindowID = nil
             self.fullscreenGrace.reset()
             let hadFullscreen = !self.lastNotifiedFullscreen.isEmpty
@@ -238,6 +321,11 @@ final class WindowMarginGuard {
                 self?.motionState.removeAll()
                 self?.backoffs.removeAll()
                 self?.unpinAttempted.removeAll()
+                self?.dragStartFrames.removeAll()
+                self?.recentDragStart.removeAll()
+                self?.safeSettledSince.removeAll()
+                self?.lastClampToSafeAt.removeAll()
+                self?.recentUnfillTarget.removeAll()
             }
         }
         if Thread.isMainThread {
@@ -269,6 +357,9 @@ final class WindowMarginGuard {
                     self?.queue.async {
                         self?.backoffs.removeAll()
                         self?.unpinAttempted.removeAll()
+                        self?.safeSettledSince.removeAll()
+                        self?.recentDragStart.removeAll()
+                        self?.recentUnfillTarget.removeAll()
                     }
                 }
             )
@@ -279,6 +370,11 @@ final class WindowMarginGuard {
                         self?.motionState.removeAll()
                         self?.backoffs.removeAll()
                         self?.unpinAttempted.removeAll()
+                        self?.dragStartFrames.removeAll()
+                        self?.recentDragStart.removeAll()
+                        self?.safeSettledSince.removeAll()
+                        self?.lastClampToSafeAt.removeAll()
+                        self?.recentUnfillTarget.removeAll()
                     }
                 }
             )
@@ -332,21 +428,53 @@ final class WindowMarginGuard {
             rawEntries: entries,
             ownPID: ownPID
         )
+        let uptime = ProcessInfo.processInfo.systemUptime
         let suppressedDisplays = fullscreenGrace.update(
             fullscreenKeys: liveFullscreen,
-            now: ProcessInfo.processInfo.systemUptime
+            now: uptime
         )
         if liveFullscreen != lastNotifiedFullscreen {
+            let changedFullscreen = liveFullscreen.symmetricDifference(lastNotifiedFullscreen)
             lastNotifiedFullscreen = liveFullscreen
+            if !changedFullscreen.isEmpty {
+                // Reset quiet-safe dwell and recent unfill guards on any display entering or exiting fullscreen.
+                safeSettledSince = safeSettledSince.filter { !changedFullscreen.contains($0.value.displayKey) }
+                recentUnfillTarget = recentUnfillTarget.filter { !changedFullscreen.contains($0.value.displayKey) }
+            }
             self.logger.info("fullscreen displays changed: \(liveFullscreen.sorted().joined(separator: ","), privacy: .public)")
             if let callback = onFullscreenDisplaysChanged {
                 DispatchQueue.main.async { callback(liveFullscreen) }
             }
         }
 
+        let screenFrames = displaySnapshots.map(\.screenFrameAX)
+
         // Never fight a drag or resize while the user holds the mouse button.
         guard CGEventSource.buttonState(.combinedSessionState, button: .left) == false else {
-            wasMouseDown = true
+            if !wasMouseDown {
+                wasMouseDown = true
+                // Any new mouse click cancels post-unfill bounce re-assertion so an immediate
+                // intentional re-Fill works right away.
+                recentUnfillTarget.removeAll()
+                // Snapshot pre-drag frames from the last mouse-up poll (so fast drags that start
+                // between 75 ms ticks still remember their exact pre-drag safeFrame bounds),
+                // filling in any newly appeared windows from the live CGWindowList.
+                dragStartFrames = lastMouseUpFrames
+                for entry in entries {
+                    guard let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0,
+                          let number = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                          let boundsDictionary = entry[kCGWindowBounds as String] as? NSDictionary else { continue }
+                    let windowID = CGWindowID(number)
+                    if dragStartFrames[windowID] != nil { continue }
+                    var bounds = CGRect.zero
+                    if CGRectMakeWithDictionaryRepresentation(boundsDictionary as CFDictionary, &bounds),
+                       let matchedScreen = WindowMarginPlan.screen(containing: bounds, screens: screenFrames),
+                       let displayEntry = displays.first(where: { $0.snapshot.screenFrameAX == matchedScreen }) {
+                        dragStartFrames[windowID] = DisplayFrameRecord(frame: bounds,
+                                                                       displayKey: displayEntry.snapshot.key)
+                    }
+                }
+            }
             return
         }
 
@@ -354,6 +482,17 @@ final class WindowMarginGuard {
         // macOS drag-to-edge tile animation to settle cleanly.
         if wasMouseDown {
             wasMouseDown = false
+            let dropCursorX = CGEvent(source: nil)?.location.x
+            recentDragStart.removeAll()
+            for (windowID, startRecord) in dragStartFrames {
+                recentDragStart[windowID] = DragReleaseRecord(
+                    startFrame: startRecord.frame,
+                    startDisplayKey: startRecord.displayKey,
+                    dropCursorX: dropCursorX,
+                    releasedAt: uptime
+                )
+            }
+            dragStartFrames.removeAll()
             motionState.removeAll()
             backoffs.removeAll()
             unpinAttempted.removeAll()
@@ -363,14 +502,19 @@ final class WindowMarginGuard {
                       let boundsDictionary = entry[kCGWindowBounds as String] as? NSDictionary else { continue }
                 var bounds = CGRect.zero
                 if CGRectMakeWithDictionaryRepresentation(boundsDictionary as CFDictionary, &bounds) {
-                    motionState[CGWindowID(number)] = MotionState(bounds: bounds, stableTicks: 0, animated: false)
+                    let windowID = CGWindowID(number)
+                    motionState[windowID] = MotionState(bounds: bounds, stableTicks: 0, animated: false)
+                    if let matchedScreen = WindowMarginPlan.screen(containing: bounds, screens: screenFrames),
+                       let displayEntry = displays.first(where: { $0.snapshot.screenFrameAX == matchedScreen }) {
+                        lastMouseUpFrames[windowID] = DisplayFrameRecord(frame: bounds,
+                                                                         displayKey: displayEntry.snapshot.key)
+                    }
                 }
             }
             return
         }
 
         let now = Date()
-        let screenFrames = displaySnapshots.map(\.screenFrameAX)
         var seenIDs = Set<CGWindowID>()
         var observedFrontWindowID: CGWindowID?
 
@@ -407,14 +551,20 @@ final class WindowMarginGuard {
                 continue
             }
 
+            let displayKey = displayEntry.snapshot.key
+            lastMouseUpFrames[windowID] = DisplayFrameRecord(frame: bounds, displayKey: displayKey)
+
             // Suspend all margin clamping on displays currently in full-screen mode (including
             // full-screen videos, native Full-Screen Spaces, Split View, and exit-settle grace)
             // or where display policy disables margins (e.g. landscape Screen Sharing Virtual Display).
             if !displayEntry.snapshot.marginPolicy.isEnabled
-                || suppressedDisplays.contains(displayEntry.snapshot.key) {
+                || suppressedDisplays.contains(displayKey) {
                 motionState[windowID] = nil
                 backoffs[windowID] = nil
                 unpinAttempted[windowID] = nil
+                safeSettledSince[windowID] = nil
+                recentDragStart[windowID] = nil
+                recentUnfillTarget[windowID] = nil
                 continue
             }
 
@@ -423,6 +573,17 @@ final class WindowMarginGuard {
                 motionState[windowID] = MotionState(bounds: bounds, stableTicks: 4, animated: false)
                 backoffs[windowID] = nil
                 unpinAttempted[windowID] = nil
+                recentDragStart[windowID] = nil
+                if plan.isFilledToSafeFrame(bounds) {
+                    if safeSettledSince[windowID]?.displayKey != displayKey {
+                        safeSettledSince[windowID] = SafeSettledRecord(displayKey: displayKey, settledAt: uptime)
+                    }
+                } else {
+                    safeSettledSince[windowID] = nil
+                    if plan.isNonFilledFrame(bounds) {
+                        lastNonFilledFrame[windowID] = DisplayFrameRecord(frame: bounds, displayKey: displayKey)
+                    }
+                }
                 continue
             }
 
@@ -460,10 +621,45 @@ final class WindowMarginGuard {
                 continue
             }
 
+            // Detect user un-fill gestures once the window has settled post-drag / post-animation:
+            // - Gesture A: dragging a `safeFrame`-filled window's titlebar >= 32 pt away with
+            //   unchanged size (<= 4 pt) on the same display.
+            // - Gesture B: double-clicking the titlebar / pressing `Window > Fill` while quietly
+            //   resting at `safeFrame` (>= 1.2 s, no recent clamp in 1.2 s), jumping to system Fill.
+            let sameDisplayPreferred = (lastNonFilledFrame[windowID]?.displayKey == displayKey)
+                ? lastNonFilledFrame[windowID]?.frame
+                : nil
+            var unfillIntent: UnfillIntent?
+            if let drag = recentDragStart.removeValue(forKey: windowID),
+               uptime - drag.releasedAt <= 1.5,
+               drag.startDisplayKey == displayKey,
+               let dragTarget = plan.dragUnfillTarget(dragStart: drag.startFrame,
+                                                      afterDrag: bounds,
+                                                      preferred: sameDisplayPreferred,
+                                                      cursorX: drag.dropCursorX) {
+                unfillIntent = .drag(target: dragTarget)
+            } else if let settled = safeSettledSince[windowID],
+                      settled.displayKey == displayKey {
+                let safeSettledFor = uptime - settled.settledAt
+                let sinceLastClamp = lastClampToSafeAt[windowID].map { uptime - $0 } ?? .infinity
+                if let toggleTarget = plan.fillToggleUnfillTarget(current: bounds,
+                                                                  safeSettledFor: safeSettledFor,
+                                                                  sinceLastClamp: sinceLastClamp,
+                                                                  preferred: sameDisplayPreferred) {
+                    unfillIntent = .fillToggle(target: toggleTarget)
+                }
+            } else if let recent = recentUnfillTarget.removeValue(forKey: windowID),
+                      recent.displayKey == displayKey,
+                      let reassertTarget = plan.unfillBounceReassertTarget(current: bounds,
+                                                                           recentUnfillTarget: recent.target,
+                                                                           sinceUnfill: uptime - recent.at) {
+                unfillIntent = .fillToggle(target: reassertTarget, isBounceReassert: true)
+            }
+
             let key = WindowKey(id: windowID, rect: bounds)
             let ownerPidT = pid_t(ownerPID)
             var isRepeatAttempt = false
-            if let existing = backoffs[windowID], existing.key == key {
+            if unfillIntent == nil, let existing = backoffs[windowID], existing.key == key {
                 let wait = backoffInterval(attempts: existing.attempts, longBackoff: existing.longBackoff)
                 guard now.timeIntervalSince(existing.lastAttempt) >= wait else { continue }
                 isRepeatAttempt = true
@@ -473,19 +669,29 @@ final class WindowMarginGuard {
                                              attempts: existing.attempts + 1,
                                              longBackoff: existing.longBackoff)
             } else {
-                // Bounds changed (or first time seeing violation): act immediately!
+                // Bounds changed, first time seeing violation, or explicit un-fill gesture: act now!
                 backoffs[windowID] = Backoff(key: key, pid: ownerPidT, lastAttempt: now, attempts: 1, longBackoff: false)
             }
 
             adjust(pid: ownerPidT, windowID: windowID, bounds: bounds,
                    target: target, plan: plan, display: displayEntry.snapshot,
-                   isRepeatAttempt: isRepeatAttempt)
+                   isRepeatAttempt: isRepeatAttempt, unfillIntent: unfillIntent)
         }
 
-        // Prune vanished windows.
+        // Prune vanished windows and expired drag snapshots so dictionaries never leak.
         motionState = motionState.filter { seenIDs.contains($0.key) }
         backoffs = backoffs.filter { seenIDs.contains($0.key) }
         unpinAttempted = unpinAttempted.filter { seenIDs.contains($0.key) }
+        lastNonFilledFrame = lastNonFilledFrame.filter { seenIDs.contains($0.key) }
+        lastMouseUpFrames = lastMouseUpFrames.filter { seenIDs.contains($0.key) }
+        safeSettledSince = safeSettledSince.filter { seenIDs.contains($0.key) }
+        lastClampToSafeAt = lastClampToSafeAt.filter { seenIDs.contains($0.key) }
+        recentDragStart = recentDragStart.filter {
+            seenIDs.contains($0.key) && (uptime - $0.value.releasedAt) <= 1.5
+        }
+        recentUnfillTarget = recentUnfillTarget.filter {
+            seenIDs.contains($0.key) && (uptime - $0.value.at) <= WindowMarginPlan.unfillBounceGuardInterval
+        }
     }
 
     private func backoffInterval(attempts: Int, longBackoff: Bool) -> TimeInterval {
@@ -512,7 +718,8 @@ final class WindowMarginGuard {
     private func adjust(pid: pid_t, windowID: CGWindowID, bounds: CGRect,
                         target: CGRect, plan: WindowMarginPlan,
                         display: FullscreenDisplayDetector.DisplaySnapshot,
-                        isRepeatAttempt: Bool) {
+                        isRepeatAttempt: Bool,
+                        unfillIntent: UnfillIntent?) {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
 
@@ -559,7 +766,7 @@ final class WindowMarginGuard {
         for window in windows {
             adjustWindow(window, app: app, pid: pid, windowID: windowID,
                          bounds: bounds, target: target, plan: plan, display: display,
-                         isRepeatAttempt: isRepeatAttempt)
+                         isRepeatAttempt: isRepeatAttempt, unfillIntent: unfillIntent)
         }
     }
 
@@ -567,7 +774,8 @@ final class WindowMarginGuard {
                               windowID: CGWindowID, bounds: CGRect,
                               target: CGRect, plan: WindowMarginPlan,
                               display: FullscreenDisplayDetector.DisplaySnapshot,
-                              isRepeatAttempt: Bool) {
+                              isRepeatAttempt: Bool,
+                              unfillIntent: UnfillIntent?) {
         if let subrole = value(window, kAXSubroleAttribute) as? String,
            subrole != kAXStandardWindowSubrole {
             return
@@ -596,11 +804,46 @@ final class WindowMarginGuard {
         }
         let canMove = isAttributeSettable(window, kAXPositionAttribute)
         let canResize = isAttributeSettable(window, kAXSizeAttribute)
+
+        // Explicit un-fill path (titlebar drag-away from `safeFrame` or Fill toggle-off while
+        // quietly settled at `safeFrame`). Requires a resizable window, and for Fill toggle-off
+        // requires the app to be frontmost and the live AX frame to still be a system Fill.
+        if let intent = unfillIntent, canResize {
+            let allowIntent: Bool
+            switch intent {
+            case .drag:
+                allowIntent = canMove
+            case .fillToggle(_, let isBounce):
+                allowIntent = (isBounce || isAppFrontmost(app, pid: pid)) && plan.isSystemFillFrame(currentBefore)
+            }
+            if allowIntent {
+                applyUnfill(intent,
+                            window: window,
+                            app: app,
+                            pid: pid,
+                            windowID: windowID,
+                            currentBefore: currentBefore,
+                            plan: plan,
+                            display: display,
+                            canResize: canResize,
+                            canMove: canMove)
+                return
+            }
+        }
+
         // Recompute against the live AX frame (and resizability) in case another matching window
         // already moved, CG bounds differed slightly from AX bounds, or the window is fixed-size.
         guard let effectiveTarget = plan.adjustedFrame(for: currentBefore, canResize: canResize) else {
             unpinAttempted[windowID] = nil
             return
+        }
+
+        let targetIsSafeFill = plan.isFilledToSafeFrame(effectiveTarget)
+        func recordClampIfSafeFill() {
+            if targetIsSafeFill {
+                lastClampToSafeAt[windowID] = ProcessInfo.processInfo.systemUptime
+                safeSettledSince[windowID] = nil
+            }
         }
 
         let needsResize = abs(currentBefore.width - effectiveTarget.width) > 1
@@ -612,6 +855,7 @@ final class WindowMarginGuard {
             _ = setPosition(window, effectiveTarget.origin)
             if waitForSafeFrame(window, plan: plan, maxSteps: 6, stepInterval: 0.012) {
                 unpinAttempted[windowID] = nil
+                recordClampIfSafeFill()
             }
             logResult(windowID: windowID, target: effectiveTarget, actual: frame(window), via: "nudge")
             return
@@ -626,6 +870,7 @@ final class WindowMarginGuard {
                             stepInterval: 0.012) {
             unpinAttempted[windowID] = nil
             backoffs[windowID] = nil
+            recordClampIfSafeFill()
             logResult(windowID: windowID, target: effectiveTarget, actual: frame(window), via: "pass1")
             return
         }
@@ -644,6 +889,7 @@ final class WindowMarginGuard {
             if waitForSafeFrame(window, plan: plan, maxSteps: 10, stepInterval: 0.012) {
                 unpinAttempted[windowID] = nil
                 backoffs[windowID] = nil
+                recordClampIfSafeFill()
                 logResult(windowID: windowID, target: effectiveTarget, actual: frame(window), via: "pass1b")
                 return
             }
@@ -675,6 +921,7 @@ final class WindowMarginGuard {
                                             tolerance: WindowMarginPlan.satisfactionTolerance) {
                             unpinAttempted[windowID] = nil
                             backoffs[windowID] = nil
+                            recordClampIfSafeFill()
                             logResult(windowID: windowID, target: effectiveTarget, actual: frame(window), via: "pass1b(aspect-restored)")
                             return
                         }
@@ -751,10 +998,13 @@ final class WindowMarginGuard {
                                               windowMenu: menu,
                                               effectiveTarget: effectiveTarget,
                                               plan: plan,
+                                              displayKey: display.key,
                                               canResize: canResize,
-                                              canMove: canMove) {
+                                              canMove: canMove,
+                                              requireNonFilled: false) {
                             unpinAttempted[windowID] = nil
                             backoffs[windowID] = nil
+                            recordClampIfSafeFill()
                             logResult(windowID: windowID,
                                       target: effectiveTarget,
                                       actual: frame(window),
@@ -772,6 +1022,7 @@ final class WindowMarginGuard {
                 if plan.isWithinSafeFrame(finalFrame, tolerance: 2) {
                     unpinAttempted[windowID] = nil
                     backoffs[windowID] = nil
+                    recordClampIfSafeFill()
                 } else {
                     unpinAttempted[windowID] = UnpinRecord(key: finalKey, pid: pid)
                     backoffs[windowID] = Backoff(key: finalKey, pid: pid, lastAttempt: Date(), attempts: 1, longBackoff: true)
@@ -798,6 +1049,100 @@ final class WindowMarginGuard {
         }
 
         logResult(windowID: windowID, target: effectiveTarget, actual: frame(window), via: "fallback")
+    }
+
+    /// Executes an explicit user un-fill gesture (titlebar drag-away or Fill toggle-off), verifying
+    /// `plan.matchesTarget(now, target: restoreTarget)` across Pass 1 / Pass 1b / Pass 2 rather
+    /// than exiting early on `isWithinSafeFrame` so macOS-pinned Electron apps also un-fill cleanly.
+    private func applyUnfill(_ intent: UnfillIntent,
+                             window: AXUIElement,
+                             app: AXUIElement,
+                             pid: pid_t,
+                             windowID: CGWindowID,
+                             currentBefore: CGRect,
+                             plan: WindowMarginPlan,
+                             display: FullscreenDisplayDetector.DisplaySnapshot,
+                             canResize: Bool,
+                             canMove: Bool) {
+        let restoreTarget = intent.target
+        safeSettledSince[windowID] = nil
+
+        func finishSuccess(stage: String) {
+            unpinAttempted[windowID] = nil
+            backoffs[windowID] = nil
+            safeSettledSince[windowID] = nil
+            lastClampToSafeAt[windowID] = nil
+            let actual = frame(window)
+            if let actual, plan.isNonFilledFrame(actual) {
+                lastNonFilledFrame[windowID] = DisplayFrameRecord(frame: actual, displayKey: display.key)
+            }
+            if !intent.isBounceReassert {
+                let remembered = actual.flatMap { plan.isNonFilledFrame($0) ? $0 : nil } ?? restoreTarget
+                recentUnfillTarget[windowID] = RecentUnfillRecord(
+                    target: remembered,
+                    displayKey: display.key,
+                    at: ProcessInfo.processInfo.systemUptime
+                )
+            } else {
+                recentUnfillTarget[windowID] = nil
+            }
+            logResult(windowID: windowID, target: restoreTarget, actual: actual, via: "\(intent.label)(\(stage))")
+        }
+
+        // Pass 1: direct applyFrame -> verify matchesTarget (never early-return on safeFrame!).
+        applyFrame(window, target: restoreTarget, canResize: canResize, canMove: canMove)
+        if waitForTargetFrame(window, target: restoreTarget, plan: plan, maxSteps: 10, stepInterval: 0.012) {
+            finishSuccess(stage: "pass1")
+            return
+        }
+
+        // Pass 1b: non-menu vertical-snap break targeting `restoreTarget`.
+        let afterPass1 = frame(window) ?? currentBefore
+        if canMove, canResize, plan.mayBeSystemPinned(afterPass1) {
+            let nudgedOrigin = CGPoint(x: restoreTarget.minX,
+                                       y: max(restoreTarget.minY, plan.visibleFrame.minY + 4))
+            _ = setPosition(window, nudgedOrigin)
+            _ = setSize(window, restoreTarget.size)
+            Thread.sleep(forTimeInterval: 0.02)
+            applyFrame(window, target: restoreTarget, canResize: canResize, canMove: canMove)
+            if waitForTargetFrame(window, target: restoreTarget, plan: plan, maxSteps: 10, stepInterval: 0.012) {
+                finishSuccess(stage: "pass1b")
+                return
+            }
+        }
+
+        // Pass 2: frontmost Window menu / Move & Resize unpinning targeting `restoreTarget`.
+        let afterPass1b = frame(window) ?? afterPass1
+        if isAppFrontmost(app, pid: pid),
+           isEligibleForWindowMenu(window, in: app),
+           let menu = windowMenu(app: app) {
+            logger.info("pass2(\(intent.label, privacy: .public)) #\(windowID) frontmost=true menuFound=true")
+            for action in Self.unpinActions {
+                if tryMenuUnpinAction(action,
+                                      window: window,
+                                      windowID: windowID,
+                                      windowMenu: menu,
+                                      effectiveTarget: restoreTarget,
+                                      plan: plan,
+                                      displayKey: display.key,
+                                      canResize: canResize,
+                                      canMove: canMove,
+                                      requireNonFilled: true) {
+                    finishSuccess(stage: "pass2(\(action.name))")
+                    return
+                }
+            }
+        }
+
+        let finalFrame = frame(window) ?? afterPass1b
+        if plan.isNonFilledFrame(finalFrame) {
+            finishSuccess(stage: "settled")
+            return
+        }
+        if canMove {
+            nudgeWithinSafeFrame(window, plan: plan)
+        }
+        logResult(windowID: windowID, target: restoreTarget, actual: frame(window), via: "\(intent.label)(fallback)")
     }
 
     private func nudgeWithinSafeFrame(_ window: AXUIElement, plan: WindowMarginPlan) {
@@ -829,8 +1174,10 @@ final class WindowMarginGuard {
                                     windowMenu: AXUIElement,
                                     effectiveTarget: CGRect,
                                     plan: WindowMarginPlan,
+                                    displayKey: String,
                                     canResize: Bool,
-                                    canMove: Bool) -> Bool {
+                                    canMove: Bool,
+                                    requireNonFilled: Bool) -> Bool {
         let beforeAction = frame(window) ?? effectiveTarget
         guard pressWindowMenuItem(menu: windowMenu,
                                   identifiers: action.identifiers,
@@ -841,13 +1188,21 @@ final class WindowMarginGuard {
 
         let didChange = waitForFrameToSettle(window, from: beforeAction)
         let settledFrame = frame(window)
+        if let settled = settledFrame,
+           plan.isNonFilledFrame(settled),
+           lastNonFilledFrame[windowID]?.displayKey != displayKey {
+            // Capture the OS's real pre-Fill / centered size when we didn't have one yet.
+            lastNonFilledFrame[windowID] = DisplayFrameRecord(frame: settled, displayKey: displayKey)
+        }
+
         let succeeded = finishUnpinAction(window: window,
                                           didChange: didChange,
                                           settledFrame: settledFrame,
                                           effectiveTarget: effectiveTarget,
                                           plan: plan,
                                           canResize: canResize,
-                                          canMove: canMove)
+                                          canMove: canMove,
+                                          requireNonFilled: requireNonFilled)
         logger.info("pass2 #\(windowID) action=\(action.name, privacy: .public) pressed=true didChange=\(didChange) settled=\(self.rectSummary(settledFrame), privacy: .public) actual=\(self.rectSummary(self.frame(window)), privacy: .public) ok=\(succeeded)")
         return succeeded
     }
@@ -858,7 +1213,8 @@ final class WindowMarginGuard {
                                    effectiveTarget: CGRect,
                                    plan: WindowMarginPlan,
                                    canResize: Bool,
-                                   canMove: Bool) -> Bool {
+                                   canMove: Bool,
+                                   requireNonFilled: Bool) -> Bool {
         if !didChange {
             applyFrame(window, target: effectiveTarget, canResize: canResize, canMove: canMove)
             Thread.sleep(forTimeInterval: 0.04)
@@ -877,7 +1233,9 @@ final class WindowMarginGuard {
             if plan.matchesTarget(now, target: effectiveTarget) {
                 return true
             }
-            if plan.isWithinSafeFrame(now, tolerance: 2) {
+            let acceptableSafe = plan.isWithinSafeFrame(now, tolerance: 2)
+                && (!requireNonFilled || plan.isNonFilledFrame(now))
+            if acceptableSafe {
                 if let prev = previousSafeFrame, rectRoughlyEqual(now, prev, tolerance: 1) {
                     identicalSafeCount += 1
                     let movedFromSettled = settledFrame.map { !rectRoughlyEqual(now, $0, tolerance: 2) } ?? true
@@ -910,6 +1268,17 @@ final class WindowMarginGuard {
                                   tolerance: CGFloat = 2) -> Bool {
         for _ in 0..<maxSteps {
             if let current = frame(window), plan.isWithinSafeFrame(current, tolerance: tolerance) {
+                return true
+            }
+            Thread.sleep(forTimeInterval: stepInterval)
+        }
+        return false
+    }
+
+    private func waitForTargetFrame(_ window: AXUIElement, target: CGRect, plan: WindowMarginPlan,
+                                    maxSteps: Int, stepInterval: TimeInterval) -> Bool {
+        for _ in 0..<maxSteps {
+            if let current = frame(window), plan.matchesTarget(current, target: target) {
                 return true
             }
             Thread.sleep(forTimeInterval: stepInterval)

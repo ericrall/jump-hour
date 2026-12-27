@@ -162,6 +162,158 @@ check(!main.matchesTarget(rect(35, 31, 2505, 1389), target: fillTarget),
 check(!main.matchesTarget(rect(20, 31, 2490, 1389), target: fillTarget),
       "matchesTarget rejects width shrink beyond sizeTolerance")
 
+// MARK: - Un-fill geometry & gesture detection (drag-away & Fill toggle-off)
+
+check(main.isFilledToSafeFrame(rect(20, 31, 2520, 1389)),
+      "isFilledToSafeFrame matches exact safeFrame")
+check(main.isFilledToSafeFrame(rect(20, 31, 2512, 1380)),
+      "isFilledToSafeFrame tolerates character-grid rounding inside safeFrame")
+check(!main.isFilledToSafeFrame(rect(0, 31, 2560, 1409)),
+      "isFilledToSafeFrame rejects unclamped system Fill")
+check(!main.isFilledToSafeFrame(rect(20, 31, 1260, 1389)),
+      "isFilledToSafeFrame rejects left half-tile")
+check(!noMarginPlan.isFilledToSafeFrame(rect(0, 31, 2560, 1409)),
+      "isFilledToSafeFrame is false when margins are disabled")
+
+check(main.isSystemFillFrame(rect(0, 31, 2560, 1409)),
+      "isSystemFillFrame matches 0 pt macOS Fill")
+check(main.isSystemFillFrame(rect(8, 39, 2544, 1393)),
+      "isSystemFillFrame matches 8 pt tiled-margin macOS Fill")
+check(!main.isSystemFillFrame(rect(0, 31, 1280, 1409)),
+      "isSystemFillFrame rejects left half-tile")
+check(!main.isSystemFillFrame(rect(1280, 31, 1280, 1409)),
+      "isSystemFillFrame rejects right half-tile")
+check(!main.isSystemFillFrame(rect(20, 31, 2520, 1389)),
+      "isSystemFillFrame rejects already-clamped safeFrame")
+check(!noMarginPlan.isSystemFillFrame(rect(0, 31, 2560, 1409)),
+      "isSystemFillFrame is false when margins are disabled")
+
+check(main.isNonFilledFrame(rect(373, 184, 1814, 1083)),
+      "isNonFilledFrame accepts floating window inside safeFrame")
+check(main.isNonFilledFrame(rect(20, 31, 1260, 1389)),
+      "isNonFilledFrame accepts half-width window inside safeFrame")
+check(!main.isNonFilledFrame(rect(20, 31, 2520, 1389)),
+      "isNonFilledFrame rejects full safeFrame")
+check(!main.isNonFilledFrame(rect(20, 31, 2512, 1380)),
+      "isNonFilledFrame rejects near-full safeFrame (< 60 pt smaller)")
+check(!main.isNonFilledFrame(rect(0, 31, 1280, 1409)),
+      "isNonFilledFrame rejects window violating safeFrame")
+
+// Fallback unfillFrame when no preferred pre-Fill frame exists:
+let imacFallback = main.unfillFrame(preferred: nil)
+check(imacFallback == rect(373, 184, 1814, 1083),
+      "iMac Pro nil fallback centers 1814x1083 inside safeFrame — got \(String(describing: imacFallback))")
+check(imacFallback.map { main.isWithinSafeFrame($0, tolerance: 0) && main.adjustedFrame(for: $0) == nil } == true,
+      "iMac Pro fallback unfillFrame is strictly safe and idempotent")
+
+let laptopFallback = laptop.unfillFrame(preferred: nil)
+check(laptopFallback == rect(204, 121, 945, 646),
+      "MacBook nil fallback centers 945x646 inside safeFrame — got \(String(describing: laptopFallback))")
+
+// Preferred same-display, cross-display, and stale oversized preferred:
+let sameDisplayPref = rect(300, 120, 1400, 900)
+check(main.unfillFrame(preferred: sameDisplayPref) == sameDisplayPref,
+      "unfillFrame restores same-display preferred origin and size")
+
+let crossDisplayPref = rect(593, 1500, 900, 650)
+let crossResult = main.unfillFrame(preferred: crossDisplayPref)
+check(crossResult == rect(830, 401, 900, 650),
+      "unfillFrame centers cross-display preferred size inside target safeFrame — got \(String(describing: crossResult))")
+
+let staleBigPref = rect(373, 184, 1814, 1083)
+check(laptop.unfillFrame(preferred: staleBigPref) == rect(204, 121, 945, 646),
+      "unfillFrame falls back to laptop ~72%x78% when cross-display preferred exceeds laptop safeFrame")
+
+// Drag-away cursor centering + safeFrame clamping:
+let dragCenterDrop = main.unfillFrame(preferred: nil, anchorOrigin: CGPoint(x: 20, y: 255), cursorX: 1280)
+check(dragCenterDrop == rect(373, 255, 1814, 1083),
+      "drag unfillFrame horizontally centers around cursorX and keeps anchorY — got \(String(describing: dragCenterDrop))")
+
+let dragRightEdgeDrop = main.unfillFrame(preferred: nil, anchorOrigin: CGPoint(x: 1200, y: 500), cursorX: 2400)
+check(dragRightEdgeDrop == rect(726, 337, 1814, 1083),
+      "drag unfillFrame clamps cursor-centered origin strictly inside safeFrame — got \(String(describing: dragRightEdgeDrop))")
+check(dragRightEdgeDrop.map { main.isWithinSafeFrame($0, tolerance: 0) } == true,
+      "clamped drag unfillFrame lies strictly within safeFrame")
+
+// Gesture A edge cases (titlebar drag-away from safeFrame):
+let safeStart = rect(20, 31, 2520, 1389)
+check(main.dragUnfillTarget(dragStart: safeStart,
+                            afterDrag: rect(20, 50, 2520, 1389),
+                            preferred: nil,
+                            cursorX: 1280) == nil,
+      "small drag jitter (< 32 pt) does NOT un-fill and still nudges back to safeFrame")
+check(main.dragUnfillTarget(dragStart: safeStart,
+                            afterDrag: rect(1280, 31, 1280, 1409),
+                            preferred: nil,
+                            cursorX: 2559) == nil,
+      "macOS edge-tile half-snap (size changed) does NOT un-fill")
+check(main.dragUnfillTarget(dragStart: safeStart,
+                            afterDrag: rect(20, 31, 1600, 1000),
+                            preferred: nil,
+                            cursorX: 1600) == nil,
+      "manual corner resize (size changed) does NOT un-fill")
+let dragAway = main.dragUnfillTarget(dragStart: safeStart,
+                                     afterDrag: rect(20, 255, 2520, 1389),
+                                     preferred: nil,
+                                     cursorX: 1280)
+check(dragAway == rect(373, 255, 1814, 1083),
+      "dragging filled Safari titlebar down >= 32 pt un-fills cleanly — got \(String(describing: dragAway))")
+check(main.dragUnfillTarget(dragStart: rect(20, 31, 1260, 1389),
+                            afterDrag: rect(20, 255, 1260, 1389),
+                            preferred: nil,
+                            cursorX: 650) == nil,
+      "dragging a half-tile window does NOT trigger filled un-fill")
+
+// Gesture B edge cases (double-click titlebar / Fill toggle-off):
+let sysFill = rect(0, 31, 2560, 1409)
+check(main.fillToggleUnfillTarget(current: sysFill,
+                                  safeSettledFor: 2.0,
+                                  sinceLastClamp: 0.47,
+                                  preferred: nil) == nil,
+      "0.47 s post-clamp Fill animation bounce does NOT toggle-off")
+check(main.fillToggleUnfillTarget(current: sysFill,
+                                  safeSettledFor: 0.8,
+                                  sinceLastClamp: 5.0,
+                                  preferred: nil) == nil,
+      "window settled < 1.2 s at safeFrame does NOT toggle-off")
+let toggleOff = main.fillToggleUnfillTarget(current: sysFill,
+                                            safeSettledFor: 2.5,
+                                            sinceLastClamp: 5.0,
+                                            preferred: sameDisplayPref)
+check(toggleOff == sameDisplayPref,
+      "quiet >= 1.2 s at safeFrame + Fill toggle restores preferred frame — got \(String(describing: toggleOff))")
+check(main.fillToggleUnfillTarget(current: rect(0, 31, 1280, 1409),
+                                  safeSettledFor: 5.0,
+                                  sinceLastClamp: 5.0,
+                                  preferred: sameDisplayPref) == nil,
+      "half-tile from safeFrame does NOT trigger Fill toggle-off")
+// Subsequent Fill on an unfilled window (safeSettledFor == 0) re-fills cleanly to safeFrame:
+check(main.fillToggleUnfillTarget(current: sysFill,
+                                  safeSettledFor: 0,
+                                  sinceLastClamp: 5.0,
+                                  preferred: sameDisplayPref) == nil
+      && main.adjustedFrame(for: sysFill) == safeStart,
+      "subsequent Fill on an unfilled window re-fills cleanly back to safeFrame")
+
+// Post-unfill Fill-completion bounce guard (~0.47 s macOS WindowManager callback vs expired > 1.0 s re-fill):
+let unfillTarget = rect(373, 184, 1814, 1083)
+check(main.unfillBounceReassertTarget(current: sysFill,
+                                      recentUnfillTarget: unfillTarget,
+                                      sinceUnfill: 0.47) == unfillTarget,
+      "0.47 s post-unfill macOS Fill completion bounce re-asserts un-fill target")
+check(main.unfillBounceReassertTarget(current: rect(8, 39, 2544, 1393),
+                                      recentUnfillTarget: unfillTarget,
+                                      sinceUnfill: 0.99) == unfillTarget,
+      "<= 1.0 s post-unfill 8 pt Fill bounce re-asserts un-fill target")
+check(main.unfillBounceReassertTarget(current: sysFill,
+                                      recentUnfillTarget: unfillTarget,
+                                      sinceUnfill: 1.05) == nil,
+      "expired (> 1.0 s) subsequent Fill returns nil so intentional re-Fill clamps to safeFrame")
+check(main.unfillBounceReassertTarget(current: rect(0, 31, 1280, 1409),
+                                      recentUnfillTarget: unfillTarget,
+                                      sinceUnfill: 0.47) == nil,
+      "half-tile during bounce guard window does NOT re-assert un-fill target")
+
 // MARK: - Multi-display & small displays
 
 let screens = [mainAX, builtInAX]
