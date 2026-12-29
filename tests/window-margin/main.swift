@@ -314,6 +314,401 @@ check(main.unfillBounceReassertTarget(current: rect(0, 31, 1280, 1409),
                                       sinceUnfill: 0.47) == nil,
       "half-tile during bounce guard window does NOT re-assert un-fill target")
 
+// MARK: - Hotzone & system-tiled detection
+
+check(main.isNearHotzoneEdge(rect(0, 31, 1280, 1409)), "left-half tile is near hotzone edge")
+check(main.isNearHotzoneEdge(rect(72, 31, 1260, 828)), "top-flush window dropped at y=31 is near hotzone edge")
+check(main.isNearHotzoneEdge(rect(1280, 200, 1270, 700)), "window within 24 pt of right edge is near hotzone edge")
+check(!main.isNearHotzoneEdge(rect(200, 200, 1000, 700)), "interior floating window is NOT near hotzone edge")
+
+check(main.isSystemTiledFrame(rect(0, 31, 1280, 1409)), "leftHalf (0,31,1280x1409) is a system tiled frame")
+check(main.isSystemTiledFrame(rect(1280, 31, 1280, 1409)), "rightHalf (1280,31,1280x1409) is a system tiled frame")
+check(main.isSystemTiledFrame(rect(0, 31, 2560, 1409)), "Fill (0,31,2560x1409) is a system tiled frame")
+check(!main.isSystemTiledFrame(rect(20, 31, 1260, 1409)), "already x-inset (20,31,1260x1409) is NOT system tiled")
+check(!main.isSystemTiledFrame(rect(20, 31, 2520, 1389)), "clamped safeFrame is NOT system tiled")
+check(!main.isSystemTiledFrame(rect(200, 200, 1000, 700)), "floating window is NOT system tiled")
+
+// MARK: - WindowMarginStateMachine deterministic replay tests
+
+do {
+    let imacKey = "imac-86"
+    let plans: [String: WindowMarginPlan] = [
+        imacKey: main,
+        "none": noMarginPlan,
+    ]
+    let safariID: CGWindowID = 34662
+    let safariPID: pid_t = 11163
+    let otherPID: pid_t = 99999
+
+    func obs(_ id: CGWindowID, pid: pid_t, _ bounds: CGRect, display: String = imacKey) -> WindowMarginStateMachine.ObservedWindow {
+        .init(id: id, pid: pid, bounds: bounds, displayKey: display)
+    }
+
+    // --- Replay 1: Safari leftHalf hotzone drop + resisted height (1409) + 20 Google Fonts clicks + 5 app switches ---
+    var sm = WindowMarginStateMachine()
+    var t: TimeInterval = 100.0
+    let dt: TimeInterval = 0.075
+
+    // Safari starts settled at (72, 31, 1260x828) before user drag-tiles to leftHalf.
+    _ = sm.step(windows: [obs(safariID, pid: safariPID, rect(72, 31, 1260, 828))],
+                plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t)
+    t += dt
+
+    // User drags to left edge hotzone and releases; WindowManager starts leftHalf animation.
+    sm.mouseDown(at: t)
+    t += 0.30
+    sm.mouseUp(cursorX: 2, at: t)
+    t += dt
+
+    // Tick 1 after release: Safari momentarily violates left edge at (10, 31, 1260x828) (nearHotzone = true).
+    // Must NOT emit a premature nudge at 75 ms!
+    let cDrop1 = sm.step(windows: [obs(safariID, pid: safariPID, rect(10, 31, 1260, 828))],
+                         plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t)
+    check(cDrop1.isEmpty, "replay1: no premature mid-animation nudge on tick 1 after hotzone drop")
+    t += dt
+
+    // WindowManager animates Safari to leftHalf (0, 31, 1280x1409). Requires 4 quiet ticks before acting.
+    let leftTile = rect(0, 31, 1280, 1409)
+    for tick in 0..<4 {
+        let cmds = sm.step(windows: [obs(safariID, pid: safariPID, leftTile)],
+                           plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t)
+        check(cmds.isEmpty, "replay1: waits quiet settle tick \(tick + 1)/4 at leftHalf before acting")
+        t += dt
+    }
+
+    // Tick 5: settled! Emits Stage 1 `.applyFrame` with `preferPositionFirst == true`.
+    let stage1Cmds = sm.step(windows: [obs(safariID, pid: safariPID, leftTile)],
+                             plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t)
+    check(stage1Cmds.count == 1, "replay1: emits Stage 1 applyFrame after 4 quiet ticks")
+    if let cmd = stage1Cmds.first {
+        check(cmd.kind == .applyFrame(target: rect(20, 31, 1260, 1389),
+                                      preferPositionFirst: true,
+                                      stageLabel: "direct"),
+              "replay1: Stage 1 uses preferPositionFirst=true for freshly tiled leftHalf — got \(cmd.kind)")
+        // Simulate Safari moving x: 0->20 and width: 1280->1260 while height resists at 1409!
+        sm.reportExecution(windowID: safariID, command: cmd,
+                           report: .issued(target: rect(20, 31, 1260, 1389),
+                                           canMove: true, canResize: true,
+                                           immediateFrame: rect(20, 31, 1260, 1409)),
+                           plan: main, uptime: t)
+    }
+    t += dt
+
+    // Run non-blocking verification ticks until Stage 2 `.deepUnpinPrepare` -> `.deepUnpinRestore` -> Stage 3 `.aspectScale` -> `.aspectRevert` -> `.resisted`.
+    var currentSafari = rect(20, 31, 1260, 1409)
+    var sawDeepPrepare = false
+    var sawDeepRestore = false
+    var sawAspectScale = false
+    var sawAspectRevert = false
+    for _ in 0..<30 {
+        let cmds = sm.step(windows: [obs(safariID, pid: safariPID, currentSafari)],
+                           plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t)
+        for cmd in cmds {
+            switch cmd.kind {
+            case .deepUnpinPrepare(let prep, _):
+                sawDeepPrepare = true
+                check(prep.minY >= main.safeFrame!.minY + 40 && prep.height <= 1389 - 100,
+                      "replay1: deepUnpinPrepare clears top-snap and bottom-snap bands — got \(prep)")
+                // Simulate height still pinned at 1409.
+                sm.reportExecution(windowID: safariID, command: cmd,
+                                   report: .issued(target: prep, canMove: true, canResize: true,
+                                                   immediateFrame: rect(20, 31, 1260, 1409)),
+                                   plan: main, uptime: t)
+            case .applyFrame(let target, _, let label):
+                if label == "deep-unpin(restore)" { sawDeepRestore = true }
+                if label == "aspect-revert" {
+                    sawAspectRevert = true
+                    currentSafari = rect(20, 31, 1260, 1409)
+                }
+                sm.reportExecution(windowID: safariID, command: cmd,
+                                   report: .issued(target: target, canMove: true, canResize: true,
+                                                   immediateFrame: currentSafari),
+                                   plan: main, uptime: t)
+            case .aspectScale(let scaled, _, _):
+                sawAspectScale = true
+                // Simulate non-aspect-locked Safari accepting narrower width while keeping height 1409.
+                currentSafari = rect(20, 31, scaled.width, 1409)
+                sm.reportExecution(windowID: safariID, command: cmd,
+                                   report: .issued(target: scaled, canMove: true, canResize: true,
+                                                   immediateFrame: currentSafari),
+                                   plan: main, uptime: t)
+            case .nudgeFallback(let nudged):
+                sm.reportExecution(windowID: safariID, command: cmd,
+                                   report: .issued(target: nudged, canMove: true, canResize: true,
+                                                   immediateFrame: currentSafari),
+                                   plan: main, uptime: t)
+            default:
+                check(false, "replay1: unexpected command \(cmd.kind)")
+            }
+        }
+        if case .resisted = sm.records[safariID]?.phase { break }
+        t += dt
+    }
+
+    check(sawDeepPrepare && sawDeepRestore, "replay1: ran non-blocking Stage 2 deepUnpinPrepare -> deepUnpinRestore")
+    check(sawAspectScale && sawAspectRevert, "replay1: Stage 3 aspectScale reverted width when height stayed 1409")
+    check(currentSafari == rect(20, 31, 1260, 1409), "replay1: resisted Safari kept full 1260 width after aspectRevert")
+    if case .resisted(let rf, let rk) = sm.records[safariID]?.phase {
+        check(rf == rect(20, 31, 1260, 1409) && rk == imacKey, "replay1: parked at .resisted((20,31,1260x1409))")
+    } else {
+        check(false, "replay1: expected .resisted phase, got \(String(describing: sm.records[safariID]?.phase))")
+    }
+
+    // 20 consecutive Google Fonts clicks + 5 app-switch cycles with unchanged bounds -> ZERO commands!
+    var clickCommands = 0
+    for clickIdx in 0..<20 {
+        sm.mouseDown(at: t)
+        t += 0.10
+        sm.mouseUp(cursorX: 500 + CGFloat(clickIdx * 10), at: t)
+        t += dt
+        for _ in 0..<4 {
+            let cmds = sm.step(windows: [obs(safariID, pid: safariPID, currentSafari)],
+                               plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t)
+            clickCommands += cmds.count
+            t += dt
+        }
+    }
+    check(clickCommands == 0, "replay1: 20 Google Fonts clicks on resisted Safari emit 0 commands (got \(clickCommands))")
+
+    var switchCommands = 0
+    for _ in 0..<5 {
+        sm.appActivated(pid: otherPID)
+        t += dt
+        switchCommands += sm.step(windows: [obs(safariID, pid: safariPID, currentSafari)],
+                                  plans: plans, suppressedDisplays: [], frontmostPID: otherPID, uptime: t).count
+        t += dt
+        sm.appActivated(pid: safariPID)
+        t += dt
+        switchCommands += sm.step(windows: [obs(safariID, pid: safariPID, currentSafari)],
+                                  plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t).count
+        t += dt
+    }
+    check(switchCommands == 0, "replay1: 5 app-switch cycles on resisted Safari emit 0 commands (got \(switchCommands))")
+
+    // Moving Safari by > 2 pt wakes `.resisted` cleanly once!
+    let movedSafari = rect(0, 31, 2560, 1409)
+    var wokeCmds: [WindowMarginStateMachine.GuardCommand] = []
+    for _ in 0..<6 {
+        let cmds = sm.step(windows: [obs(safariID, pid: safariPID, movedSafari)],
+                           plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t)
+        wokeCmds.append(contentsOf: cmds)
+        t += dt
+        if !wokeCmds.isEmpty { break }
+    }
+    check(wokeCmds.count == 1, "replay1: moving resisted window > 2 pt wakes cleanly once (got \(wokeCmds.count))")
+
+    // --- Replay 2: Fill -> safeFrame -> unfill-drag -> re-Fill -> >= 1.2s dwell -> unfill-toggle -> 0.47s bounce -> fresh click + intentional re-Fill ---
+    var sm2 = WindowMarginStateMachine()
+    var t2: TimeInterval = 500.0
+    let preFill = rect(300, 120, 1400, 900)
+    let safeFull = rect(20, 31, 2520, 1389)
+    let fillRaw = rect(0, 31, 2560, 1409)
+
+    // Start settled at preFill (records lastNonFilled).
+    _ = sm2.step(windows: [obs(safariID, pid: safariPID, preFill)],
+                 plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t2)
+    t2 += dt
+    check(sm2.records[safariID]?.lastNonFilled?.frame == preFill, "replay2: records lastNonFilled")
+
+    // Fill to fillRaw -> clamps to safeFull.
+    var fillCmd: WindowMarginStateMachine.GuardCommand?
+    for _ in 0..<6 {
+        let cmds = sm2.step(windows: [obs(safariID, pid: safariPID, fillRaw)],
+                            plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t2)
+        if let first = cmds.first { fillCmd = first; break }
+        t2 += dt
+    }
+    check(fillCmd?.kind == .applyFrame(target: safeFull, preferPositionFirst: true, stageLabel: "direct"),
+          "replay2: Fill emits applyFrame to safeFrame — got \(String(describing: fillCmd?.kind))")
+    sm2.reportExecution(windowID: safariID, command: fillCmd!,
+                        report: .issued(target: safeFull, canMove: true, canResize: true, immediateFrame: safeFull),
+                        plan: main, uptime: t2)
+    t2 += dt
+
+    // Gesture A: titlebar drag-away from safeFull to (20, 260, 2520x1389) -> emits unfill-drag centered on cursorX!
+    sm2.mouseDown(at: t2)
+    t2 += 0.25
+    sm2.mouseUp(cursorX: 1280, at: t2)
+    t2 += dt
+    var dragUnfillCmd: WindowMarginStateMachine.GuardCommand?
+    for _ in 0..<6 {
+        let cmds = sm2.step(windows: [obs(safariID, pid: safariPID, rect(20, 260, 2520, 1389))],
+                            plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t2)
+        if let first = cmds.first { dragUnfillCmd = first; break }
+        t2 += dt
+    }
+    let expectedDragTarget = rect(580, 260, 1400, 900) // cursorX 1280 - 1400/2 = 580
+    check(dragUnfillCmd?.kind == .unfillApply(target: expectedDragTarget, intent: .drag, stageLabel: "direct"),
+          "replay2: titlebar drag-away emits unfill-drag centered on cursorX — got \(String(describing: dragUnfillCmd?.kind))")
+    sm2.reportExecution(windowID: safariID, command: dragUnfillCmd!,
+                        report: .issued(target: expectedDragTarget, canMove: true, canResize: true, immediateFrame: expectedDragTarget),
+                        plan: main, uptime: t2)
+    t2 += 1.5 // let bounce window expire
+
+    // Re-Fill to fillRaw -> clamps cleanly back to safeFull.
+    var refillCmd: WindowMarginStateMachine.GuardCommand?
+    for _ in 0..<6 {
+        let cmds = sm2.step(windows: [obs(safariID, pid: safariPID, fillRaw)],
+                            plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t2)
+        if let first = cmds.first { refillCmd = first; break }
+        t2 += dt
+    }
+    check(refillCmd?.kind == .applyFrame(target: safeFull, preferPositionFirst: true, stageLabel: "direct"),
+          "replay2: re-Fill clamps cleanly back to safeFrame — got \(String(describing: refillCmd?.kind))")
+    sm2.reportExecution(windowID: safariID, command: refillCmd!,
+                        report: .issued(target: safeFull, canMove: true, canResize: true, immediateFrame: safeFull),
+                        plan: main, uptime: t2)
+
+    // Dwell >= 1.2 s quietly at safeFull, then double-click titlebar -> Gesture B unfill-toggle!
+    t2 += 2.0
+    _ = sm2.step(windows: [obs(safariID, pid: safariPID, safeFull)],
+                 plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t2)
+    sm2.mouseDown(at: t2)
+    t2 += 0.05
+    sm2.mouseUp(cursorX: 1280, at: t2)
+    t2 += dt
+
+    var toggleCmd: WindowMarginStateMachine.GuardCommand?
+    for _ in 0..<6 {
+        let cmds = sm2.step(windows: [obs(safariID, pid: safariPID, fillRaw)],
+                            plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t2)
+        if let first = cmds.first { toggleCmd = first; break }
+        t2 += dt
+    }
+    check(toggleCmd?.kind == .unfillApply(target: expectedDragTarget, intent: .toggle, stageLabel: "direct"),
+          "replay2: quiet >= 1.2 s Fill emits unfill-toggle — got \(String(describing: toggleCmd?.kind))")
+    sm2.reportExecution(windowID: safariID, command: toggleCmd!,
+                        report: .issued(target: expectedDragTarget, canMove: true, canResize: true, immediateFrame: expectedDragTarget),
+                        plan: main, uptime: t2)
+
+    // 0.47 s later (no mouse click): WindowManager Fill completion bounce -> unfill-bounce re-asserts!
+    t2 += 0.20
+    _ = sm2.step(windows: [obs(safariID, pid: safariPID, expectedDragTarget)],
+                 plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t2)
+    t2 += 0.27
+    var bounceCmd: WindowMarginStateMachine.GuardCommand?
+    for _ in 0..<6 {
+        let cmds = sm2.step(windows: [obs(safariID, pid: safariPID, fillRaw)],
+                            plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t2)
+        if let first = cmds.first { bounceCmd = first; break }
+        t2 += dt
+    }
+    check(bounceCmd?.kind == .unfillApply(target: expectedDragTarget, intent: .bounce, stageLabel: "direct"),
+          "replay2: 0.47 s Fill bounce re-asserts unfill-bounce — got \(String(describing: bounceCmd?.kind))")
+    sm2.reportExecution(windowID: safariID, command: bounceCmd!,
+                        report: .issued(target: expectedDragTarget, canMove: true, canResize: true, immediateFrame: expectedDragTarget),
+                        plan: main, uptime: t2)
+
+    // Fresh mouse click immediately clears recentUnfill -> intentional re-Fill clamps cleanly to safeFull!
+    t2 += 0.15
+    sm2.mouseDown(at: t2)
+    t2 += 0.05
+    sm2.mouseUp(cursorX: 1280, at: t2)
+    t2 += dt
+    var postClickRefill: WindowMarginStateMachine.GuardCommand?
+    for _ in 0..<6 {
+        let cmds = sm2.step(windows: [obs(safariID, pid: safariPID, fillRaw)],
+                            plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t2)
+        if let first = cmds.first { postClickRefill = first; break }
+        t2 += dt
+    }
+    check(postClickRefill?.kind == .applyFrame(target: safeFull, preferPositionFirst: true, stageLabel: "direct"),
+          "replay2: fresh click cancels bounce guard so immediate intentional re-Fill clamps to safeFrame")
+
+    // --- Replay 3: Pure-AX multi-stage progression (deepUnpin succeeds; aspectScale succeeds) ---
+    var sm3 = WindowMarginStateMachine()
+    var t3: TimeInterval = 900.0
+    let pinID: CGWindowID = 21034
+    let pinnedBounds = rect(20, 31, 2520, 1409)
+    var pinFrame = pinnedBounds
+    var deepSucceeded = false
+    for _ in 0..<25 {
+        let cmds = sm3.step(windows: [obs(pinID, pid: 70345, pinFrame)],
+                            plans: plans, suppressedDisplays: [], frontmostPID: 70345, uptime: t3)
+        for cmd in cmds {
+            switch cmd.kind {
+            case .applyFrame(let target, _, let label):
+                if label == "deep-unpin(restore)" {
+                    // After deepUnpinPrepare broke the height lock, restore succeeds cleanly!
+                    pinFrame = target
+                    deepSucceeded = true
+                }
+                sm3.reportExecution(windowID: pinID, command: cmd,
+                                    report: .issued(target: target, canMove: true, canResize: true, immediateFrame: pinFrame),
+                                    plan: main, uptime: t3)
+            case .deepUnpinPrepare(let prep, _):
+                // Deep unpin shrinks height past bottom snap band!
+                pinFrame = prep
+                sm3.reportExecution(windowID: pinID, command: cmd,
+                                    report: .issued(target: prep, canMove: true, canResize: true, immediateFrame: pinFrame),
+                                    plan: main, uptime: t3)
+            default:
+                break
+            }
+        }
+        if case .settled = sm3.records[pinID]?.phase { break }
+        t3 += dt
+    }
+    check(deepSucceeded && pinFrame == safeFull, "replay3a: Stage 2 deepUnpinPrepare -> deepUnpinRestore unpins to safeFrame")
+    if case .settled(let sf, _, _) = sm3.records[pinID]?.phase {
+        check(sf == safeFull, "replay3a: settled cleanly at safeFrame after deepUnpin")
+    } else {
+        check(false, "replay3a: expected .settled after deepUnpin, got \(String(describing: sm3.records[pinID]?.phase))")
+    }
+
+    // Aspect-ratio locked window (Device Hub #40816 at (696, 31, 669x1409)):
+    let aspectID: CGWindowID = 40816
+    var aspectFrame = rect(696, 31, 669, 1409)
+    var aspectScaled = false
+    for _ in 0..<30 {
+        let cmds = sm3.step(windows: [obs(aspectID, pid: 228, aspectFrame)],
+                            plans: plans, suppressedDisplays: [], frontmostPID: 70345, uptime: t3)
+        for cmd in cmds {
+            switch cmd.kind {
+            case .aspectScale(let scaled, _, _):
+                aspectScaled = true
+                aspectFrame = scaled
+                sm3.reportExecution(windowID: aspectID, command: cmd,
+                                    report: .issued(target: scaled, canMove: true, canResize: true, immediateFrame: aspectFrame),
+                                    plan: main, uptime: t3)
+            case .applyFrame(let target, _, _), .deepUnpinPrepare(let target, _):
+                // Aspect-locked window rejects width=669/height=1389 and deepUnpinRestore width=669.
+                sm3.reportExecution(windowID: aspectID, command: cmd,
+                                    report: .issued(target: target, canMove: true, canResize: true, immediateFrame: aspectFrame),
+                                    plan: main, uptime: t3)
+            default:
+                break
+            }
+        }
+        if case .settled = sm3.records[aspectID]?.phase { break }
+        t3 += dt
+    }
+    check(aspectScaled && aspectFrame == rect(696, 31, 659, 1389),
+          "replay3b: aspect-locked window scales cleanly to (696,31,659x1389) — got \(aspectFrame)")
+
+    // --- Replay 4: Fullscreen & Screen Sharing .none display suppression preserves lastNonFilled ---
+    var sm4 = WindowMarginStateMachine()
+    var t4: TimeInterval = 1200.0
+    let fsID: CGWindowID = 555
+    _ = sm4.step(windows: [obs(fsID, pid: safariPID, preFill)],
+                 plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t4)
+    t4 += dt
+    check(sm4.records[fsID]?.lastNonFilled?.frame == preFill, "replay4: captured lastNonFilled before fullscreen")
+    sm4.fullscreenDisplaysChanged(changedDisplayKeys: [imacKey])
+    let supCmds = sm4.step(windows: [obs(fsID, pid: safariPID, rect(0, 0, 2560, 1440))],
+                           plans: plans, suppressedDisplays: [imacKey], frontmostPID: safariPID, uptime: t4)
+    check(supCmds.isEmpty, "replay4: suppressed fullscreen display emits 0 commands")
+    check(sm4.records[fsID]?.lastNonFilled?.frame == preFill,
+          "replay4: fullscreen suppression preserves lastNonFilled while clearing transient phase")
+    check(sm4.records[fsID]?.safeSettled == nil, "replay4: fullscreen suppression clears safeSettled")
+
+    let noneCmds = sm4.step(windows: [obs(fsID, pid: safariPID, rect(0, 31, 2560, 1409), display: "none")],
+                            plans: plans, suppressedDisplays: [], frontmostPID: safariPID, uptime: t4 + dt)
+    check(noneCmds.isEmpty, "replay4: Screen Sharing .none display emits 0 commands")
+    check(sm4.records[fsID]?.lastNonFilled?.frame == preFill,
+          "replay4: .none display policy preserves lastNonFilled")
+}
+
 // MARK: - Multi-display & small displays
 
 let screens = [mainAX, builtInAX]

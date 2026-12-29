@@ -88,6 +88,10 @@ struct WindowMarginPlan {
     /// tiles, macOS's 8 pt "Tiled windows have margins", and near-edge snaps up to 12 pt).
     static let tileSnapBand: CGFloat = 12
 
+    /// Gap from a screen edge within which macOS Sequoia/Tahoe's drag-to-edge tiling hotzones can
+    /// trigger a multi-frame spring animation after mouse release.
+    static let hotzoneBand: CGFloat = 24
+
     /// Minimum size reduction below `safeFrame` (on at least one axis) required for a frame to
     /// count as a non-filled window eligible to remember and restore on un-fill.
     static let nonFilledMarginDelta: CGFloat = 60
@@ -339,6 +343,28 @@ struct WindowMarginPlan {
         let nearTop = abs(window.minY - visibleFrame.minY) <= Self.tileSnapBand
         let nearBottom = abs(window.maxY - visibleFrame.maxY) <= Self.tileSnapBand
         return nearLeft && nearRight && nearTop && nearBottom
+    }
+
+    /// Whether `window` sits near macOS's left, right, or top edge-tiling hotzone band. Used by
+    /// `WindowMarginStateMachine` to wait full spring-settle ticks after edge drops, preventing
+    /// mid-animation races with `WindowManager`.
+    func isNearHotzoneEdge(_ window: CGRect) -> Bool {
+        let nearLeft = window.minX <= visibleFrame.minX + Self.hotzoneBand
+        let nearRight = window.maxX >= visibleFrame.maxX - Self.hotzoneBand
+        let nearTop = window.minY <= visibleFrame.minY + Self.hotzoneBand
+        return nearLeft || nearRight || nearTop
+    }
+
+    /// Whether `window` looks like a freshly-tiled macOS `WindowManager` full-height frame
+    /// (`leftHalf`, `rightHalf`, or `Fill`): spans the full vertical extent of `visibleFrame`
+    /// within `tileSnapBand` and touches the left or right `visibleFrame` edge.
+    func isSystemTiledFrame(_ window: CGRect) -> Bool {
+        guard safeFrame != nil, !isFilledToSafeFrame(window) else { return false }
+        let nearTop = abs(window.minY - visibleFrame.minY) <= Self.tileSnapBand
+        let nearBottom = abs(window.maxY - visibleFrame.maxY) <= Self.tileSnapBand
+        let nearLeft = abs(window.minX - visibleFrame.minX) <= Self.tileSnapBand
+        let nearRight = abs(window.maxX - visibleFrame.maxX) <= Self.tileSnapBand
+        return nearTop && nearBottom && (nearLeft || nearRight)
     }
 
     /// Whether `window` sits inside `safeFrame` and is substantially smaller than `safeFrame`

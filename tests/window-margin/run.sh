@@ -7,6 +7,7 @@ OUT="${TMPDIR:-/tmp}/hourring-window-margin"
 mkdir -p "$OUT"
 swiftc -Onone \
   "$ROOT/Sources/WindowMarginPlan.swift" \
+  "$ROOT/Sources/WindowMarginStateMachine.swift" \
   "$ROOT/Sources/FullscreenDisplayDetector.swift" \
   "$ROOT/tests/window-margin/main.swift" \
   -framework AppKit \
